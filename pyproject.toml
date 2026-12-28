@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "neurox-mcp"
+version = "1.0.0"
+description = "Model-agnostic, server-enforced neuro-symbolic scientific discovery & engineering MCP server."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.2.0,<2",
+    "pydantic>=2.0",
+    "httpx>=0.27.0",
+    "sympy>=1.13",
+    "scipy>=1.13",
+    "numpy>=1.26",
+    "pint>=0.24",
+    "matplotlib>=3.9",
+]
+
+[project.optional-dependencies]
+science = [
+    "CoolProp>=7.0",
+    "cantera>=3.0",
+    "rdkit>=2024.9",
+    "PySpice>=1.5",
+    "control>=0.10",
+    "scikit-fem>=10.0",
+    "networkx>=3.2",
+    "z3-solver>=4.13",
+    "cvxpy>=1.5",
+    "biopython>=1.84",
+    "astropy>=6.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+neurox-mcp = "neurox_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/neurox_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: tests that call live external scientific APIs (deselected by default with -m 'not live')",
+]

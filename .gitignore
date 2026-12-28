@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+*.db
+*.db-wal
+*.db-shm
+lean_workspace/.tmp/
+lean_workspace/.lake/
+dist/
+*.egg-info/
+.tools/
+*.zip
+inverter_coldplate_design/
