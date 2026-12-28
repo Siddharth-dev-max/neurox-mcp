@@ -8,6 +8,9 @@ version = "1.0.0"
 description = "Model-agnostic, server-enforced neuro-symbolic scientific discovery & engineering MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.2.0,<2",

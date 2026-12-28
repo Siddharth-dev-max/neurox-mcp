@@ -357,4 +357,4 @@ tests/                         # Offline deterministic suites + @pytest.mark.liv
 
 ## License
 
-Copyright © 2026 `Siddharth-dev-max`. **Proprietary — All Rights Reserved.** See [LICENSE](LICENSE) for full terms.
+Copyright 2026 `Siddharth-dev-max`. Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for full terms.
