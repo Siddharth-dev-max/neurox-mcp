@@ -57,10 +57,12 @@ BLOCKED_CALLS: frozenset[str] = frozenset({"__import__", "eval", "exec"})
 _WINDOWS_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT", "PATH")
 
 _NEUROX_CHECK_PATH = Path(__file__).with_name("neurox_check.py")
+_SCIENTIA_PATH = Path(__file__).with_name("scientia.py")
 _MODULE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,40}$")
 _RESERVED_MODULE_NAMES: frozenset[str] = frozenset(
     {
         "neurox_check",
+        "scientia",
         "builtins",
         "__builtins__",
         "numpy",
@@ -291,6 +293,7 @@ def _export_colab_handoff(
     out_path = session_dir / f"colab_{safe_rev}.py"
 
     neurox_check_source = _NEUROX_CHECK_PATH.read_text(encoding="utf-8")
+    scientia_source = _SCIENTIA_PATH.read_text(encoding="utf-8")
     inlined_modules_blocks: list[str] = []
     for mod_rec in session_modules or []:
         m_name = str(mod_rec.get("module_name") or "").strip()
@@ -315,6 +318,11 @@ def _export_colab_handoff(
         f'"""\n\n'
         f"import sys as _sys\n"
         f"import types as _types\n\n"
+        f"_SCIENTIA_SOURCE = {scientia_source!r}\n\n"
+        f'if "scientia" not in _sys.modules:\n'
+        f'    _sci_mod = _types.ModuleType("scientia")\n'
+        f"    exec(_SCIENTIA_SOURCE, _sci_mod.__dict__)\n"
+        f'    _sys.modules["scientia"] = _sci_mod\n\n'
         f"_NEUROX_CHECK_SOURCE = {neurox_check_source!r}\n\n"
         f'if "neurox_check" not in _sys.modules:\n'
         f'    _nc_mod = _types.ModuleType("neurox_check")\n'
@@ -414,6 +422,7 @@ def run_python_verifier(
     try:
         with tempfile.TemporaryDirectory(prefix="neurox_py_") as tmp:
             temp_dir = Path(tmp)
+            shutil.copy2(_SCIENTIA_PATH, temp_dir / "scientia.py")
             shutil.copy2(_NEUROX_CHECK_PATH, temp_dir / "neurox_check.py")
             script_path = temp_dir / "script.py"
             script_path.write_text(python_code, encoding="utf-8")
@@ -561,6 +570,7 @@ def run_python_verifier(
                 adversarial_checks=_extract_summary_list(payload, "adversarial_checks"),
                 physical_bounds=_extract_summary_list(payload, "physical_bounds"),
                 pareto_optimization=_extract_summary_list(payload, "pareto_optimization"),
+                scientia_records=_extract_summary_list(payload, "scientia_records"),
                 stdout=stdout,
                 stderr=stderr,
                 artifacts=artifacts,
@@ -627,6 +637,7 @@ def run_python_verifier(
     adversarial_checks = _extract_summary_list(payload, "adversarial_checks")
     physical_bounds = _extract_summary_list(payload, "physical_bounds")
     pareto_optimization = _extract_summary_list(payload, "pareto_optimization")
+    scientia_records = _extract_summary_list(payload, "scientia_records")
     reported_status = payload.get("status")
     reported_passed = bool(payload.get("passed"))
 
@@ -711,6 +722,7 @@ def run_python_verifier(
             adversarial_checks=adversarial_checks,
             physical_bounds=physical_bounds,
             pareto_optimization=pareto_optimization,
+            scientia_records=scientia_records,
             anomaly_flags=anomaly_flags,
             lean_metrics_path=lean_metrics_path_str,
             lean_metric_names=lean_metric_names,
@@ -751,6 +763,7 @@ def run_python_verifier(
         fidelity=fidelity,
         adversarial_checks=adversarial_checks,
         physical_bounds=physical_bounds,
+        scientia_records=scientia_records,
         anomaly_flags=anomaly_flags,
         error_code=error_code,
         stdout=stdout,

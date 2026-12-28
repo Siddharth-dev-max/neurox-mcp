@@ -61,7 +61,13 @@ _SERVER_INSTRUCTIONS = (
     "to satisfy P99 UQ and adversarial corners, the final summary MUST present both points "
     "side-by-side: (a) Unconstrained Nominal Pareto Optimum (apples-to-apples performance "
     "ceiling), and (b) UQ + Adversarial Certified Design Point (explicitly showing the "
-    "'cost of safety' margin)."
+    "'cost of safety' margin). "
+    "Scientia extension: effort_level='Scientia' inherits all Ultra floors and additionally "
+    "requires a grounded novelty gap (`neurox_check.declare_novelty_gap(...)` -> "
+    "NOVELTY_GAP_REQUIRED) plus at least one scientific discovery artifact via "
+    "`neurox_check.discover_law(...)`, `neurox_check.design_experiment(...)`, or "
+    "`neurox_check.test_conjecture(...)` (SCIENTIA_DISCOVERY_REQUIRED), rendered in the "
+    "HTML Dossier's Scientia Discovery Ledger."
 )
 
 

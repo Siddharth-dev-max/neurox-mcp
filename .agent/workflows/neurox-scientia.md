@@ -1,0 +1,13 @@
+---
+description: Run a Neurox Scientia novel-discovery session (inherits all Ultra gates + novelty gap, law/experiment/conjecture discovery, and Scientia Discovery Ledger).
+---
+
+1. Call `neurox_init_session` with `effort_level="Scientia"`, explicit `quantitative_targets`, `physical_constraints`, and `pareto_objective` (`require_offdesign_min >= 2`; inherits all Ultra compute/UQ/optimization/Rung-3/Lean floors, `timeout_sec` defaults to 300s).
+2. Call `neurox_ground_knowledge` with 2–5 queries (>= 30 unique grounding sources), audit relevant materials via `neurox_lookup_material`, and ground real COTS vendor datasheets / orderable MPNs where applicable.
+3. **Novelty Gap Declaration (Required):** Identify conflicting evidence, unexplored regimes, or missing mechanisms from the grounded sources and call `neurox_check.declare_novelty_gap(gap_type, conflicting_sources, unexplored_regime, falsifiable_prediction, summary=...)` (satisfies `NOVELTY_GAP_REQUIRED`).
+4. **Scientific Discovery Artifact (Required — at least one):**
+   - `neurox_check.discover_law(X, y, var_names, dim_matrix=..., target_dim=...)` — Buckingham-Pi dimensionless STLSQ + greedy scaling-law discovery scored by holdout R², RMSE, complexity, and BIC.
+   - `neurox_check.design_experiment(models, bounds, sigma=..., top_k=5)` — LHS + Nelder-Mead optimal discriminating experiment design across competing hypotheses with pairwise sigma separation and EIG.
+   - `neurox_check.test_conjecture(name, expr_str, bounds, use_z3=True)` — numeric falsification (LHS + corners + Nelder-Mead) followed by Z3 symbolic proof (`PROVED_Z3`) or counterexample witness (`REFUTED`) plus Lean 4 theorem skeleton.
+5. **Reusable Physics Modules & Ultra Verification:** Save shared vectorized `batch_eval_fn(X)` evaluators with `neurox_save_module`, explore >= 4 distinct branches via `declare_architecture(...)`, run `optimize_pareto(..., budget>=2000, n_seeds=3, batch_eval_fn=...)` (recommend `budget>=5000`), run `check_robustness(..., n_samples>=2500, batch_eval_fn=...)`, `>= 2` `check_offdesign` cases, Rung-3 `declare_fidelity(..., cross_check_conservation_err_pct<=0.1)`, survive the server-issued `ADVERSARIAL_CHALLENGE_PENDING` corner, and certify in strict `neurox_verify_lean` binding `NeuroxMetrics.*` with `export_colab_script=True`.
+6. Call `neurox_finalize_report` (reporting both Nominal Pareto Optimum and UQ + Adversarial Certified Design Point side-by-side when backed off) and share the portable HTML Dossier featuring the **Scientia Discovery Ledger** (`dossier_html_path`).

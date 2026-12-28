@@ -74,6 +74,7 @@ _PARETO_EFFORT_LEVELS = {
     EffortLevel.EXTRA_HIGH,
     EffortLevel.MAX,
     EffortLevel.ULTRA,
+    EffortLevel.SCIENTIA,
 }
 _LEAN_HARD_FAILURE_STATUSES = {
     VerifierStatus.FAIL,
@@ -993,6 +994,39 @@ class NeuroxStateMachine:
                 },
             )
 
+        if preset.require_novelty_gap or preset.require_scientia_discovery:
+            sci_records = [
+                r for r in (dd.get("scientia_records") or []) if isinstance(r, dict)
+            ]
+            has_gap = any(r.get("event_type") == "SCIENTIA_NOVELTY_GAP" for r in sci_records)
+            has_discovery = any(
+                r.get("event_type")
+                in {
+                    "SCIENTIA_DISCOVERED_LAW",
+                    "SCIENTIA_OPTIMAL_EXPERIMENT",
+                    "SCIENTIA_CONJECTURE",
+                }
+                for r in sci_records
+            )
+            if preset.require_novelty_gap and not has_gap:
+                return (
+                    "NOVELTY_GAP_REQUIRED",
+                    (
+                        "Scientia effort preset requires at least one grounded novelty gap "
+                        "logged via neurox_check.declare_novelty_gap(...)."
+                    ),
+                    {"scientia_records_count": len(sci_records)},
+                )
+            if preset.require_scientia_discovery and not has_discovery:
+                return (
+                    "SCIENTIA_DISCOVERY_REQUIRED",
+                    (
+                        "Scientia effort preset requires at least one discovery artifact "
+                        "(discover_law, design_experiment, or test_conjecture) before finalization."
+                    ),
+                    {"scientia_records_count": len(sci_records)},
+                )
+
         return None, None, {}
 
     def _recompute_state_after_verification(
@@ -1357,6 +1391,11 @@ class NeuroxStateMachine:
                     dd.setdefault("branch_opt_evals", {})
                     dd.setdefault("branch_opt_seeds", {})
                     dd.setdefault("branch_hv_seed_cv_pct", {})
+                    dd.setdefault("scientia_records", [])
+                    if effective_result.scientia_records:
+                        for s_rec in effective_result.scientia_records:
+                            if isinstance(s_rec, dict) and s_rec not in dd["scientia_records"]:
+                                dd["scientia_records"].append(s_rec)
 
                     # Record Pareto optimization evals, seeds, HV repeatability & cross-architecture frontier.
                     opt_runs = effective_result.pareto_optimization or []
@@ -1462,6 +1501,7 @@ class NeuroxStateMachine:
                         )
 
                     effective_result.adversarial_challenge = dd.get("adversarial_challenge")
+                    sci_all = [r for r in (dd.get("scientia_records") or []) if isinstance(r, dict)]
                     effective_result.deep_discovery_status = {
                         "enabled": True,
                         "branches_evaluated": len(dd["evaluated_branches"]),
@@ -1484,6 +1524,13 @@ class NeuroxStateMachine:
                         "min_pareto_points": preset.min_pareto_points,
                         "converged": bool(dd.get("converged")),
                         "convergence_reason": dd.get("convergence_reason"),
+                        "scientia_summary": {
+                            "novelty_gaps": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"),
+                            "discovered_laws": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_DISCOVERED_LAW"),
+                            "optimal_experiments": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"),
+                            "conjectures": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_CONJECTURE"),
+                            "total": len(sci_all),
+                        },
                         "gate_code": dd_gate_code,
                         "gate_message": dd_gate_msg,
                     }
@@ -1683,6 +1730,19 @@ class NeuroxStateMachine:
         remaining = max(0, preset.max_iterations - session.iteration_count)
         budget_exhausted = session.iteration_count >= preset.max_iterations
 
+        sci_status_recs = [
+            r
+            for r in ((session.deep_discovery_state or {}).get("scientia_records") or [])
+            if isinstance(r, dict)
+        ]
+        scientia_counts = {
+            "novelty_gaps": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"),
+            "discovered_laws": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_DISCOVERED_LAW"),
+            "optimal_experiments": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"),
+            "conjectures": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_CONJECTURE"),
+            "total": len(sci_status_recs),
+        }
+
         return {
             "ok": True,
             "session": session.model_dump(mode="json"),
@@ -1706,6 +1766,7 @@ class NeuroxStateMachine:
             "deep_discovery_state": (
                 session.deep_discovery_state if session.deep_discovery else None
             ),
+            "scientia_counts": scientia_counts,
             "last_errors": last_errors,
             "can_finalize": self._can_finalize(session, preset, current_hyp),
             "next_recommended_tool": self._next_recommended_tool(

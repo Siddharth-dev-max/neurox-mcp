@@ -34,6 +34,7 @@ _fidelity: dict[str, Any] = {}
 _adversarial_checks: list[dict[str, Any]] = []
 _physical_bounds: list[dict[str, Any]] = []
 _pareto_optimizations: list[dict[str, Any]] = []
+_scientia_records: list[dict[str, Any]] = []
 
 
 def reset_checks() -> None:
@@ -53,6 +54,7 @@ def reset_checks() -> None:
     _adversarial_checks.clear()
     _physical_bounds.clear()
     _pareto_optimizations.clear()
+    _scientia_records.clear()
 
 
 def declare_architecture(
@@ -2157,6 +2159,21 @@ def emit_result(
         "adversarial_checks": _sanitize_for_json(_adversarial_checks),
         "physical_bounds": _sanitize_for_json(_physical_bounds),
         "pareto_optimization": _sanitize_for_json(_pareto_optimizations),
+        "scientia_records": _sanitize_for_json(_scientia_records),
     }
     print(status)
     print(f"{NEUROX_RESULT_PREFIX}{json.dumps(payload)}")
+
+
+# Additive Neurox Scientia re-exports (standalone sibling or package import).
+try:
+    import scientia as _scientia_mod  # type: ignore[import-not-found]
+except ImportError:
+    from neurox_mcp.verifiers import scientia as _scientia_mod  # type: ignore[no-redef]
+
+_scientia_mod.set_audit_hook(_scientia_records.append, _failures.append)
+
+discover_law = _scientia_mod.discover_law
+declare_novelty_gap = _scientia_mod.declare_novelty_gap
+design_experiment = _scientia_mod.design_experiment
+test_conjecture = _scientia_mod.test_conjecture

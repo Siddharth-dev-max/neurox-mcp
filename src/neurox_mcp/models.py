@@ -18,6 +18,7 @@ class EffortLevel(StrEnum):
     EXTRA_HIGH = "Extra High"
     MAX = "Max"
     ULTRA = "Ultra"
+    SCIENTIA = "Scientia"
 
 
 class SessionState(StrEnum):
@@ -81,6 +82,8 @@ class EffortPreset(BaseModel):
     min_opt_seeds: int = 1
     default_python_timeout_sec: int = 30
     min_mc_samples: int = 0
+    require_novelty_gap: bool = False
+    require_scientia_discovery: bool = False
 
 
 class PhysicalConstant(BaseModel):
@@ -176,6 +179,7 @@ class PythonVerificationResult(BaseModel):
     adversarial_checks: list[dict[str, Any]] = Field(default_factory=list)
     physical_bounds: list[dict[str, Any]] = Field(default_factory=list)
     pareto_optimization: list[dict[str, Any]] = Field(default_factory=list)
+    scientia_records: list[dict[str, Any]] = Field(default_factory=list)
     adversarial_challenge: dict[str, Any] | None = None
     deep_discovery_status: dict[str, Any] = Field(default_factory=dict)
     anomaly_flags: list[dict[str, Any]] = Field(default_factory=list)

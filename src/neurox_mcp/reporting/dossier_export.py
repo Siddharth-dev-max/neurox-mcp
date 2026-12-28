@@ -230,6 +230,97 @@ def _render_pareto_scatter_svg(
     return "\n".join(svg)
 
 
+def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None) -> str:
+    dd = (session.deep_discovery_state or {}) if getattr(session, "deep_discovery", False) else {}
+    records: list[dict[str, Any]] = [
+        r for r in (dd.get("scientia_records") or []) if isinstance(r, dict)
+    ]
+    for r in ((py_res or {}).get("scientia_records") or []):
+        if isinstance(r, dict) and r not in records:
+            records.append(r)
+    if not records:
+        return ""
+
+    gaps = [r for r in records if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"]
+    laws = [r for r in records if r.get("event_type") == "SCIENTIA_DISCOVERED_LAW"]
+    conjs = [r for r in records if r.get("event_type") == "SCIENTIA_CONJECTURE"]
+    exps = [r for r in records if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"]
+
+    parts: list[str] = []
+    if gaps:
+        g_rows = "".join(
+            f"<tr><td><span class='badge badge-info'>{_esc(g.get('gap_type'))}</span></td>"
+            f"<td><code>{_esc(', '.join(g.get('conflicting_sources') or []))}</code></td>"
+            f"<td>{_esc(g.get('unexplored_regime'))}</td>"
+            f"<td>{_esc(g.get('falsifiable_prediction'))}</td></tr>"
+            for g in gaps
+        )
+        parts.append(
+            "<h3>Novelty Gap Map</h3>"
+            "<table><thead><tr><th>Type</th><th>Conflicting Sources</th>"
+            "<th>Unexplored Regime</th><th>Falsifiable Prediction</th></tr></thead>"
+            f"<tbody>{g_rows}</tbody></table>"
+        )
+    if laws:
+        l_rows = "".join(
+            f"<tr><td><code>{_esc(lw.get('formula'))}</code></td>"
+            f"<td>{_fmt_num(lw.get('holdout_r2'))}</td>"
+            f"<td>{_fmt_num(lw.get('holdout_rmse'))}</td>"
+            f"<td>{_esc(lw.get('complexity'))}</td>"
+            f"<td><code>{_esc(', '.join(lw.get('pi_groups') or []) or '—')}</code></td></tr>"
+            for lw in laws
+        )
+        parts.append(
+            "<h3>Discovered Scaling Laws</h3>"
+            "<table><thead><tr><th>Formula</th><th>Holdout R²</th><th>Holdout RMSE</th>"
+            "<th>Complexity</th><th>Pi Groups</th></tr></thead>"
+            f"<tbody>{l_rows}</tbody></table>"
+        )
+    if conjs:
+        c_rows = []
+        for c in conjs:
+            st_val = str(c.get("status") or "UNKNOWN")
+            badge_cls = "badge-ok" if st_val == "PROVED_Z3" else "badge-fail" if st_val == "REFUTED" else "badge-warn"
+            detail = c.get("counterexample") if st_val == "REFUTED" else c.get("proof_method")
+            c_rows.append(
+                f"<tr><td><code>{_esc(c.get('name'))}</code></td>"
+                f"<td><code>{_esc(c.get('expr_str'))}</code></td>"
+                f"<td><span class='badge {badge_cls}'>{_esc(st_val)}</span></td>"
+                f"<td><code>{_esc(detail or '—')}</code></td></tr>"
+            )
+        parts.append(
+            "<h3>Symbolic Conjectures</h3>"
+            "<table><thead><tr><th>Name</th><th>Expression</th><th>Status</th>"
+            "<th>Counterexample / Proof</th></tr></thead>"
+            f"<tbody>{''.join(c_rows)}</tbody></table>"
+        )
+    if exps:
+        e_rows = []
+        for ex in exps:
+            for item in (ex.get("top_experiments") or [])[:5]:
+                if not isinstance(item, dict):
+                    continue
+                e_rows.append(
+                    f"<tr><td>#{_esc(item.get('rank'))}</td>"
+                    f"<td><code>{_esc(item.get('x'))}</code></td>"
+                    f"<td><code>{_esc(item.get('predictions'))}</code></td>"
+                    f"<td>{_fmt_num(item.get('min_pairwise_sigma'))}σ / {_fmt_num(item.get('max_pairwise_sigma'))}σ</td>"
+                    f"<td>{_fmt_num(item.get('eig'))}</td></tr>"
+                )
+        if e_rows:
+            parts.append(
+                "<h3>Top Optimal Lab Experiments</h3>"
+                "<table><thead><tr><th>Rank</th><th>Settings</th><th>Predicted Outputs</th>"
+                "<th>Min / Max σ</th><th>EIG</th></tr></thead>"
+                f"<tbody>{''.join(e_rows)}</tbody></table>"
+            )
+
+    return (
+        "<h2>Scientia Discovery Ledger</h2>"
+        f"<div class='card'>{''.join(parts)}</div>"
+    )
+
+
 def _render_deep_discovery_section(session: Any, py_res: dict[str, Any] | None = None) -> str:
     dd = session.deep_discovery_state if getattr(session, "deep_discovery", False) else {}
     if not dd:
@@ -732,6 +823,8 @@ def export_html_dossier(
   <div class="card">{branches_html}</div>
 
   {_render_deep_discovery_section(session, py_res)}
+
+  {_render_scientia_section(session, py_res)}
 
   <h2>Robustness &amp; Tornado Sensitivity</h2>
   {robustness_html}

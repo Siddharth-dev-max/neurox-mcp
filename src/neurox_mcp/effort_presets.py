@@ -111,6 +111,29 @@ EFFORT_PRESETS: dict[EffortLevel, EffortPreset] = {
         default_python_timeout_sec=300,
         min_mc_samples=2500,
     ),
+    EffortLevel.SCIENTIA: EffortPreset(
+        level=EffortLevel.SCIENTIA,
+        max_iterations=100,
+        min_grounding_sources=30,
+        python_level="exhaustive_sweep_colab",
+        lean_required=True,
+        lean_recommended=True,
+        lean_strict=True,
+        max_branches=None,
+        colab_handoff=True,
+        unlimited_label=True,
+        min_distinct_branches=4,
+        min_fidelity_rung=3,
+        adversarial_stress_required=True,
+        min_pareto_points=4,
+        convergence_tol_pct=0.5,
+        min_opt_evals=2000,
+        min_opt_seeds=3,
+        default_python_timeout_sec=300,
+        min_mc_samples=2500,
+        require_novelty_gap=True,
+        require_scientia_discovery=True,
+    ),
 }
 
 _ALIASES: dict[str, EffortLevel] = {
@@ -125,6 +148,7 @@ _ALIASES: dict[str, EffortLevel] = {
     "xhigh": EffortLevel.EXTRA_HIGH,
     "max": EffortLevel.MAX,
     "ultra": EffortLevel.ULTRA,
+    "scientia": EffortLevel.SCIENTIA,
 }
 
 

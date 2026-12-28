@@ -39,6 +39,7 @@ def default_deep_discovery_state() -> dict[str, Any]:
         "convergence_reason": None,
         "convergence_details": {},
         "physical_bounds": [],
+        "scientia_records": [],
     }
 
 
