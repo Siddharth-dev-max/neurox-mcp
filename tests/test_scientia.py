@@ -325,3 +325,180 @@ emit_result(True, metrics={"r2": law["holdout_r2"], "best_eig": exp["best_eig"]}
             artifacts=[],
         )
         assert "Scientia Discovery Ledger" not in d_ul.read_text(encoding="utf-8")
+
+
+def test_discover_law_gp_nested_nonlinear_auto_trigger() -> None:
+    import time
+
+    neurox_check.reset_checks()
+    rng = np.random.default_rng(42)
+    n = 120
+    # Three-variable dimensional input reducing to two dimensionless groups:
+    # Pi_1 = c / K_ref, Pi_2 = E_a / kT -> nested sigmoid/Arrhenius law!
+    c = rng.uniform(0.3, 3.0, n)
+    k_ref = rng.uniform(0.8, 1.2, n)
+    pi1 = c / k_ref
+    pi2 = rng.uniform(-2.0, 2.0, n)
+    y = 2.5 * pi1 / (1.0 + 0.8 * np.exp(-1.5 * pi2))
+    # [M, L, T]: c=[1,-3,0], K_ref=[1,-3,0], Pi_2=[0,0,0]
+    dim_mat = [[1, 1, 0], [-3, -3, 0]]
+    X = np.column_stack([c, k_ref, pi2])
+
+    t0 = time.perf_counter()
+    res = neurox_check.discover_law(
+        X,
+        y,
+        var_names=["c", "K_ref", "Theta"],
+        dim_matrix=dim_mat,
+        holdout_frac=0.2,
+        max_terms=4,
+        seed=42,
+        mode="auto",
+        gp_generations=35,
+        gp_pop_size=100,
+        gp_max_depth=4,
+        gp_r2_trigger=0.995,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 10.0, f"GP discovery took too long: {elapsed:.2f}s"
+    assert res["event_type"] == "SCIENTIA_DISCOVERED_LAW"
+    assert res["method_used"] == "gp"
+    assert res["dimensionless"] is True
+    assert res["holdout_r2"] >= 0.995
+    assert any(p.get("method_used") == "gp" for p in res["pareto_front"])
+
+
+def test_discover_pde_noisy_1d_burgers_weak_form() -> None:
+    neurox_check.reset_checks()
+    rng = np.random.default_rng(7)
+    nx = 128
+    L = 2.0 * np.pi
+    x = np.linspace(0.0, L, nx, endpoint=False)
+    k_wave = np.fft.rfftfreq(nx, d=L / (2.0 * np.pi * nx))
+    nu = 0.05
+
+    # Accurate pseudospectral RK4 integration of 1D viscous Burgers' equation:
+    # u_t = -u * u_x + nu * u_xx
+    def rhs(u_val: np.ndarray) -> np.ndarray:
+        u_hat = np.fft.rfft(u_val)
+        ux = np.fft.irfft(1j * k_wave * u_hat, n=nx)
+        uxx = np.fft.irfft(-(k_wave ** 2) * u_hat, n=nx)
+        return -u_val * ux + nu * uxx
+
+    u0 = np.sin(x) + 0.5 * np.sin(2.0 * x)
+    dt = 0.002
+    n_steps = 400  # T = 0.8
+    save_every = 10
+    frames = [u0.copy()]
+    times = [0.0]
+    u_cur = u0.copy()
+    for step in range(1, n_steps + 1):
+        k1 = rhs(u_cur)
+        k2 = rhs(u_cur + 0.5 * dt * k1)
+        k3 = rhs(u_cur + 0.5 * dt * k2)
+        k4 = rhs(u_cur + dt * k3)
+        u_cur = u_cur + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        if step % save_every == 0:
+            frames.append(u_cur.copy())
+            times.append(step * dt)
+
+    t = np.array(times, dtype=float)
+    u_clean = np.vstack(frames)
+    noise = rng.normal(0.0, 0.015 * float(np.std(u_clean)), size=u_clean.shape)
+    u_noisy = u_clean + noise
+
+    res = neurox_check.discover_pde(
+        u_noisy,
+        (t, x),
+        var_name="u",
+        method="weak",
+        poly_order=2,
+        max_deriv=3,
+        holdout_frac=0.2,
+        max_terms=4,
+        n_test_funcs=64,
+        seed=42,
+    )
+    assert res["event_type"] == "SCIENTIA_DISCOVERED_PDE"
+    assert res["method_used"] == "weak"
+    assert res["dimension"] == 1
+    assert res["holdout_r2"] >= 0.98
+    assert set(res["terms"]) == {"u*u_x", "u_xx"}, f"Unexpected terms: {res['terms']} ({res['formula']})"
+    assert res["coefficients"]["u*u_x"] == pytest.approx(-1.0, abs=0.12)
+    assert res["coefficients"]["u_xx"] == pytest.approx(0.05, abs=0.015)
+
+
+def test_discover_pde_2d_diffusion_and_dossier_ledger(tmp_path: Path) -> None:
+    neurox_check.reset_checks()
+    rng = np.random.default_rng(19)
+    nt, ny, nx = 24, 28, 28
+    t = np.linspace(0.0, 0.8, nt)
+    y = np.linspace(0.0, np.pi, ny)
+    x = np.linspace(0.0, np.pi, nx)
+    T, Y, X = np.meshgrid(t, y, x, indexing="ij")
+    D = 0.08
+    # Exact analytical solution to u_t = D * (u_xx + u_yy).
+    u_clean = (
+        np.exp(-D * (1.0 + 1.0) * T) * np.sin(X) * np.sin(Y)
+        + 0.6 * np.exp(-D * (4.0 + 1.0) * T) * np.sin(2.0 * X) * np.sin(Y)
+        + 0.4 * np.exp(-D * (1.0 + 4.0) * T) * np.sin(X) * np.sin(2.0 * Y)
+    )
+    u_noisy = u_clean + rng.normal(0.0, 0.01 * float(np.std(u_clean)), size=u_clean.shape)
+
+    res = neurox_check.discover_pde(
+        u_noisy,
+        (t, y, x),
+        var_name="u",
+        method="weak",
+        poly_order=2,
+        max_deriv=2,
+        holdout_frac=0.2,
+        max_terms=4,
+        n_test_funcs=64,
+        seed=42,
+    )
+    assert res["event_type"] == "SCIENTIA_DISCOVERED_PDE"
+    assert res["method_used"] == "weak"
+    assert res["dimension"] == 2
+    assert res["holdout_r2"] >= 0.98
+    terms = set(res["terms"])
+    if "laplacian(u)" in terms:
+        assert res["coefficients"]["laplacian(u)"] == pytest.approx(D, abs=0.01)
+    else:
+        assert {"u_xx", "u_yy"} <= terms
+        assert res["coefficients"]["u_xx"] == pytest.approx(D, abs=0.01)
+        assert res["coefficients"]["u_yy"] == pytest.approx(D, abs=0.01)
+
+    # Confirm HTML Dossier renders SCIENTIA_DISCOVERED_PDE and law method_used.
+    with NeuroxDB(db_path=tmp_path / "pde_d.db", traces_dir=tmp_path / "traces") as db:
+        sm = NeuroxStateMachine(db)
+        sess = sm.init_session("Scientia PDE Dossier", "physics", EffortLevel.SCIENTIA)
+        sess.deep_discovery_state["scientia_records"] = [
+            {
+                "event_type": "SCIENTIA_DISCOVERED_LAW",
+                "method_used": "gp",
+                "formula": "3*c/(0.5*K_ref + c)",
+                "holdout_r2": 0.9999,
+                "holdout_rmse": 0.002,
+                "complexity": 5,
+                "pi_groups": ["Pi_1 = c/K_ref"],
+            },
+            res,
+        ]
+        db.update_session(sess)
+        st = sm.get_status(sess.session_id)
+        assert st["scientia_counts"]["discovered_pdes"] == 1
+        d_path = export_html_dossier(
+            db,
+            sess.session_id,
+            summary_markdown="# Scientia PDE Report",
+            final_status="UNVERIFIED_GAPS",
+            artifacts=[],
+        )
+        d_html = d_path.read_text(encoding="utf-8")
+        assert "Scientia Discovery Ledger" in d_html
+        assert "Discovered PDEs" in d_html
+        assert "Discovered Scaling Laws" in d_html
+        assert "gp" in d_html
+        assert "weak" in d_html
+        assert "2D" in d_html

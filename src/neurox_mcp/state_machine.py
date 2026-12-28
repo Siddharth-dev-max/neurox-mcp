@@ -1003,6 +1003,7 @@ class NeuroxStateMachine:
                 r.get("event_type")
                 in {
                     "SCIENTIA_DISCOVERED_LAW",
+                    "SCIENTIA_DISCOVERED_PDE",
                     "SCIENTIA_OPTIMAL_EXPERIMENT",
                     "SCIENTIA_CONJECTURE",
                 }
@@ -1527,6 +1528,7 @@ class NeuroxStateMachine:
                         "scientia_summary": {
                             "novelty_gaps": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"),
                             "discovered_laws": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_DISCOVERED_LAW"),
+                            "discovered_pdes": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_DISCOVERED_PDE"),
                             "optimal_experiments": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"),
                             "conjectures": sum(1 for r in sci_all if r.get("event_type") == "SCIENTIA_CONJECTURE"),
                             "total": len(sci_all),
@@ -1738,6 +1740,7 @@ class NeuroxStateMachine:
         scientia_counts = {
             "novelty_gaps": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"),
             "discovered_laws": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_DISCOVERED_LAW"),
+            "discovered_pdes": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_DISCOVERED_PDE"),
             "optimal_experiments": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"),
             "conjectures": sum(1 for r in sci_status_recs if r.get("event_type") == "SCIENTIA_CONJECTURE"),
             "total": len(sci_status_recs),

@@ -2174,6 +2174,7 @@ except ImportError:
 _scientia_mod.set_audit_hook(_scientia_records.append, _failures.append)
 
 discover_law = _scientia_mod.discover_law
+discover_pde = _scientia_mod.discover_pde
 declare_novelty_gap = _scientia_mod.declare_novelty_gap
 design_experiment = _scientia_mod.design_experiment
 test_conjecture = _scientia_mod.test_conjecture

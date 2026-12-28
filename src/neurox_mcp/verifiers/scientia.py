@@ -154,8 +154,25 @@ def discover_law(
     holdout_frac: float = 0.2,
     max_terms: int = 4,
     seed: int = 42,
+    mode: str = "auto",
+    gp_generations: int = 35,
+    gp_pop_size: int = 100,
+    gp_max_depth: int = 4,
+    gp_r2_trigger: float = 0.995,
 ) -> dict[str, Any]:
-    """Discover a parsimonious, optionally Buckingham-Pi dimensionless scaling law."""
+    """Discover a parsimonious, optionally Buckingham-Pi dimensionless scaling law.
+
+    Runs fast STLSQ + greedy forward subset selection first. When ``mode == "gp"``
+    or (``mode == "auto"`` and STLSQ holdout R^2 < ``gp_r2_trigger``), automatically
+    runs pure-Python vectorized tournament-selection Genetic Programming over the
+    dimensionless Pi-groups (or raw variables) with bounded TRF constant polishing.
+    """
+    clean_mode = str(mode or "auto").strip().lower()
+    if clean_mode not in ("auto", "stlsq", "gp"):
+        msg = f"SCIENTIA_INVALID_INPUT: mode={mode!r} must be one of ('auto', 'stlsq', 'gp')."
+        _fail(msg)
+        raise ValueError(msg)
+
     X_arr = np.asarray(X, dtype=float)
     if X_arr.ndim == 1:
         X_arr = X_arr.reshape(-1, 1)
@@ -407,24 +424,71 @@ def discover_law(
         _fail(msg)
         raise RuntimeError(msg)
 
+    for entry in evaluated:
+        entry["method_used"] = "stlsq"
+
+    best_stlsq = min(evaluated, key=lambda e: (e["bic"], e["complexity"], e["holdout_rmse"]))
+    run_gp = (
+        clean_mode == "gp"
+        or (clean_mode == "auto" and best_stlsq["holdout_r2"] < float(gp_r2_trigger))
+    )
+
+    gp_evaluated: list[dict[str, Any]] = []
+    if run_gp and len(base_features) > 0:
+        F_mat = np.column_stack([fv for _, fv, _ in base_features])
+        F_tr = F_mat[train_idx]
+        F_ho = F_mat[hold_idx]
+        feat_exprs = [fe for _, _, fe in base_features]
+        feat_names = [fn for fn, _, _ in base_features]
+        gp_evaluated = _run_gp_discovery(
+            F_tr=F_tr,
+            F_ho=F_ho,
+            y_tr_fit=y_tr_fit,
+            y_tr_orig=y_tr_orig,
+            y_ho_orig=y_ho_orig,
+            scale_tr=scale_tr,
+            scale_ho=scale_ho,
+            feat_names=feat_names,
+            feat_exprs=feat_exprs,
+            target_scale_expr=target_scale_expr,
+            generations=max(1, int(gp_generations)),
+            pop_size=max(16, int(gp_pop_size)),
+            max_depth=max(2, int(gp_max_depth)),
+            seed=int(seed),
+        )
+
+    if clean_mode == "gp" and gp_evaluated:
+        pool = gp_evaluated
+    else:
+        pool = evaluated + gp_evaluated
+
     # Extract Pareto front of (complexity, holdout_rmse) — both minimized.
     pareto: list[dict[str, Any]] = []
-    for i, a in enumerate(evaluated):
+    for i, a in enumerate(pool):
         dominated = any(
             j != i
             and b["complexity"] <= a["complexity"]
             and b["holdout_rmse"] <= a["holdout_rmse"] + 1e-12
             and (b["complexity"] < a["complexity"] or b["holdout_rmse"] < a["holdout_rmse"] - 1e-12)
-            for j, b in enumerate(evaluated)
+            for j, b in enumerate(pool)
         )
         if not dominated:
             pareto.append(a)
     pareto.sort(key=lambda e: (e["complexity"], e["holdout_rmse"]))
 
-    best = min(evaluated, key=lambda e: (e["bic"], e["complexity"], e["holdout_rmse"]))
+    if clean_mode == "auto" and gp_evaluated:
+        best_gp = min(gp_evaluated, key=lambda e: (e["holdout_rmse"], e["bic"]))
+        if best_gp["holdout_r2"] > best_stlsq["holdout_r2"] + 1e-4 or best_gp["bic"] < best_stlsq["bic"]:
+            best = best_gp
+        else:
+            best = best_stlsq
+    else:
+        best = min(pool, key=lambda e: (e["bic"], e["complexity"], e["holdout_rmse"]))
+
     result: dict[str, Any] = _to_json_safe(
         {
             "event_type": "SCIENTIA_DISCOVERED_LAW",
+            "method_used": best.get("method_used", "stlsq"),
             "formula": best["formula"],
             "terms": best["terms"],
             "coefficients": best["coefficients"],
@@ -446,6 +510,7 @@ def discover_law(
                     "holdout_rmse": p["holdout_rmse"],
                     "holdout_r2": p["holdout_r2"],
                     "bic": p["bic"],
+                    "method_used": p.get("method_used", "stlsq"),
                 }
                 for p in pareto
             ],
@@ -453,7 +518,7 @@ def discover_law(
     )
     _record(result)
     print(
-        f"[PASS] Scientia discover_law: {result['formula']} "
+        f"[PASS] Scientia discover_law ({result['method_used']}): {result['formula']} "
         f"(holdout_R2={result['holdout_r2']:.5f}, terms={result['complexity']}, BIC={result['bic']:.2f})"
     )
     return result
@@ -990,3 +1055,1024 @@ def test_conjecture(
     _record(res)
     print(f"[PASS] Scientia test_conjecture '{clean_name}': {status} ({proof_method})")
     return res
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Vectorized Genetic Programming (for nonlinear discover_law)
+# ---------------------------------------------------------------------------
+
+_GP_BINARY_OPS: tuple[str, ...] = ("+", "-", "*", "/", "pow")
+_GP_UNARY_OPS: tuple[str, ...] = ("exp", "log", "sqrt", "tanh", "sin", "cos", "neg")
+_GP_CONST_POOL: tuple[float, ...] = (-2.0, -1.5, -1.0, -0.5, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0)
+
+
+def _gp_tree_size(node: tuple[Any, ...]) -> int:
+    tag = node[0]
+    if tag in ("var", "const"):
+        return 1
+    if tag == "u":
+        return 1 + _gp_tree_size(node[2])
+    return 1 + _gp_tree_size(node[2]) + _gp_tree_size(node[3])
+
+
+def _gp_tree_depth(node: tuple[Any, ...]) -> int:
+    # Koza convention: leaves have depth 0.
+    tag = node[0]
+    if tag in ("var", "const"):
+        return 0
+    if tag == "u":
+        return 1 + _gp_tree_depth(node[2])
+    return 1 + max(_gp_tree_depth(node[2]), _gp_tree_depth(node[3]))
+
+
+def _gp_tree_key(node: tuple[Any, ...]) -> str:
+    tag = node[0]
+    if tag == "var":
+        return f"v{node[1]}"
+    if tag == "const":
+        return f"c{round(float(node[1]), 2)}"
+    if tag == "u":
+        return f"{node[1]}({_gp_tree_key(node[2])})"
+    return f"({_gp_tree_key(node[2])}{node[1]}{_gp_tree_key(node[3])})"
+
+
+def _gp_random_leaf(rng: np.random.Generator, n_vars: int) -> tuple[Any, ...]:
+    if rng.random() < 0.65:
+        return ("var", int(rng.integers(0, n_vars)))
+    if rng.random() < 0.5:
+        return ("const", float(_GP_CONST_POOL[int(rng.integers(0, len(_GP_CONST_POOL)))]))
+    val = float(rng.uniform(-3.0, 3.0))
+    if abs(val) < 0.1:
+        val = 0.5 if val >= 0 else -0.5
+    return ("const", val)
+
+
+def _gp_random_tree(
+    rng: np.random.Generator,
+    n_vars: int,
+    max_depth: int,
+    grow: bool = True,
+) -> tuple[Any, ...]:
+    if max_depth <= 0:
+        return _gp_random_leaf(rng, n_vars)
+    if grow and rng.random() < 0.25:
+        return _gp_random_leaf(rng, n_vars)
+    if rng.random() < 0.34:
+        op = _GP_UNARY_OPS[int(rng.integers(0, len(_GP_UNARY_OPS)))]
+        return ("u", op, _gp_random_tree(rng, n_vars, max_depth - 1, grow=grow))
+    op = _GP_BINARY_OPS[int(rng.integers(0, len(_GP_BINARY_OPS)))]
+    # Slightly prefer +, -, *, / over raw pow for numerical stability.
+    if op == "pow" and rng.random() < 0.5:
+        op = _GP_BINARY_OPS[int(rng.integers(0, 4))]
+    left = _gp_random_tree(rng, n_vars, max_depth - 1, grow=grow)
+    right = _gp_random_tree(rng, n_vars, max_depth - 1, grow=grow)
+    return ("b", op, left, right)
+
+
+def _gp_collect_paths(node: tuple[Any, ...], prefix: tuple[int, ...] = ()) -> list[tuple[int, ...]]:
+    paths = [prefix]
+    tag = node[0]
+    if tag == "u":
+        paths.extend(_gp_collect_paths(node[2], prefix + (2,)))
+    elif tag == "b":
+        paths.extend(_gp_collect_paths(node[2], prefix + (2,)))
+        paths.extend(_gp_collect_paths(node[3], prefix + (3,)))
+    return paths
+
+
+def _gp_get_subtree(node: tuple[Any, ...], path: tuple[int, ...]) -> tuple[Any, ...]:
+    cur = node
+    for idx in path:
+        cur = cur[idx]
+    return cur
+
+
+def _gp_replace_subtree(
+    node: tuple[Any, ...],
+    path: tuple[int, ...],
+    replacement: tuple[Any, ...],
+) -> tuple[Any, ...]:
+    if not path:
+        return replacement
+    idx = path[0]
+    child = _gp_replace_subtree(node[idx], path[1:], replacement)
+    if node[0] == "u":
+        return ("u", node[1], child)
+    if idx == 2:
+        return ("b", node[1], child, node[3])
+    return ("b", node[1], node[2], child)
+
+
+def _gp_eval(node: tuple[Any, ...], F: np.ndarray, const_override: list[float] | None = None, cursor: list[int] | None = None) -> np.ndarray:
+    n = F.shape[0]
+    tag = node[0]
+    if tag == "var":
+        return F[:, node[1]]
+    if tag == "const":
+        if const_override is not None and cursor is not None:
+            idx = cursor[0]
+            cursor[0] = idx + 1
+            val = float(const_override[idx])
+        else:
+            val = float(node[1])
+        return np.full(n, val, dtype=float)
+    with np.errstate(all="ignore"):
+        if tag == "u":
+            op = node[1]
+            a = _gp_eval(node[2], F, const_override, cursor)
+            if op == "exp":
+                return np.exp(np.clip(a, -30.0, 30.0))
+            if op == "log":
+                return np.log(np.abs(a) + 1e-9)
+            if op == "sqrt":
+                return np.sqrt(np.abs(a))
+            if op == "tanh":
+                return np.tanh(a)
+            if op == "sin":
+                return np.sin(a)
+            if op == "cos":
+                return np.cos(a)
+            return -a
+        op = node[1]
+        a = _gp_eval(node[2], F, const_override, cursor)
+        b = _gp_eval(node[3], F, const_override, cursor)
+        if op == "+":
+            return a + b
+        if op == "-":
+            return a - b
+        if op == "*":
+            return a * b
+        if op == "/":
+            denom = np.where(np.abs(b) > 1e-9, b, np.where(b >= 0.0, 1e-9, -1e-9))
+            return a / denom
+        # Safe bounded pow
+        return np.power(np.clip(np.abs(a), 1e-9, 1e6), np.clip(b, -4.0, 4.0))
+
+
+def _gp_extract_consts(node: tuple[Any, ...], out: list[float]) -> None:
+    tag = node[0]
+    if tag == "const":
+        out.append(float(node[1]))
+    elif tag == "u":
+        _gp_extract_consts(node[2], out)
+    elif tag == "b":
+        _gp_extract_consts(node[2], out)
+        _gp_extract_consts(node[3], out)
+
+
+def _gp_inject_consts(node: tuple[Any, ...], vals: list[float], cursor: list[int]) -> tuple[Any, ...]:
+    tag = node[0]
+    if tag == "var":
+        return node
+    if tag == "const":
+        idx = cursor[0]
+        cursor[0] = idx + 1
+        return ("const", float(vals[idx]))
+    if tag == "u":
+        return ("u", node[1], _gp_inject_consts(node[2], vals, cursor))
+    return (
+        "b",
+        node[1],
+        _gp_inject_consts(node[2], vals, cursor),
+        _gp_inject_consts(node[3], vals, cursor),
+    )
+
+
+def _gp_to_sympy(node: tuple[Any, ...], feat_exprs: list[sp.Expr]) -> sp.Expr:
+    tag = node[0]
+    if tag == "var":
+        return feat_exprs[node[1]]
+    if tag == "const":
+        fv = float(node[1])
+        if abs(fv - round(fv)) < 1e-7:
+            return sp.Integer(int(round(fv)))
+        return sp.Float(float(f"{fv:.6g}"))
+    if tag == "u":
+        op = node[1]
+        a = _gp_to_sympy(node[2], feat_exprs)
+        if op == "exp":
+            return sp.exp(a)
+        if op == "log":
+            return sp.log(sp.Abs(a) + sp.Float(1e-9))
+        if op == "sqrt":
+            return sp.sqrt(sp.Abs(a))
+        if op == "tanh":
+            return sp.tanh(a)
+        if op == "sin":
+            return sp.sin(a)
+        if op == "cos":
+            return sp.cos(a)
+        return -a
+    op = node[1]
+    a = _gp_to_sympy(node[2], feat_exprs)
+    b = _gp_to_sympy(node[3], feat_exprs)
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if op == "/":
+        return a / b
+    return sp.Abs(a) ** b
+
+
+def _gp_mutate(rng: np.random.Generator, tree: tuple[Any, ...], n_vars: int, max_depth: int) -> tuple[Any, ...]:
+    paths = _gp_collect_paths(tree)
+    path = paths[int(rng.integers(0, len(paths)))]
+    sub = _gp_get_subtree(tree, path)
+    roll = rng.random()
+    if roll < 0.35:
+        avail_depth = max(1, max_depth - len(path))
+        rep = _gp_random_tree(rng, n_vars, avail_depth, grow=True)
+        return _gp_replace_subtree(tree, path, rep)
+    if roll < 0.70 and sub[0] == "const":
+        delta = float(rng.normal(0.0, 0.35))
+        scale = float(math.exp(np.clip(rng.normal(0.0, 0.25), -1.0, 1.0)))
+        new_c = float(np.clip(sub[1] * scale + delta, -20.0, 20.0))
+        return _gp_replace_subtree(tree, path, ("const", new_c))
+    if sub[0] == "u":
+        new_op = _GP_UNARY_OPS[int(rng.integers(0, len(_GP_UNARY_OPS)))]
+        return _gp_replace_subtree(tree, path, ("u", new_op, sub[2]))
+    if sub[0] == "b":
+        new_op = _GP_BINARY_OPS[int(rng.integers(0, len(_GP_BINARY_OPS)))]
+        return _gp_replace_subtree(tree, path, ("b", new_op, sub[2], sub[3]))
+    return _gp_replace_subtree(tree, path, _gp_random_leaf(rng, n_vars))
+
+
+def _gp_crossover(
+    rng: np.random.Generator,
+    t1: tuple[Any, ...],
+    t2: tuple[Any, ...],
+    max_depth: int,
+) -> tuple[Any, ...]:
+    p1 = _gp_collect_paths(t1)
+    p2 = _gp_collect_paths(t2)
+    for _ in range(4):
+        path1 = p1[int(rng.integers(0, len(p1)))]
+        path2 = p2[int(rng.integers(0, len(p2)))]
+        cand = _gp_replace_subtree(t1, path1, _gp_get_subtree(t2, path2))
+        if _gp_tree_depth(cand) <= max_depth:
+            return cand
+    return t1
+
+
+def _run_gp_discovery(
+    *,
+    F_tr: np.ndarray,
+    F_ho: np.ndarray,
+    y_tr_fit: np.ndarray,
+    y_tr_orig: np.ndarray,
+    y_ho_orig: np.ndarray,
+    scale_tr: np.ndarray,
+    scale_ho: np.ndarray,
+    feat_names: list[str],
+    feat_exprs: list[sp.Expr],
+    target_scale_expr: sp.Expr,
+    generations: int,
+    pop_size: int,
+    max_depth: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    from scipy.optimize import least_squares
+
+    rng = np.random.default_rng(int(seed))
+    n_vars = F_tr.shape[1]
+    y_scale_norm = float(np.std(y_tr_orig))
+    if y_scale_norm <= 1e-12:
+        y_scale_norm = max(float(np.mean(np.abs(y_tr_orig))), 1.0)
+    parsimony_w = 0.002
+
+    def _has_var(node: tuple[Any, ...]) -> bool:
+        tag = node[0]
+        if tag == "var":
+            return True
+        if tag == "const":
+            return False
+        if tag == "u":
+            return _has_var(node[2])
+        return _has_var(node[2]) or _has_var(node[3])
+
+    def _fit_tree(tree: tuple[Any, ...]) -> tuple[float, float, float, float, int]:
+        if not _has_var(tree):
+            return (1e12, 1.0, 0.0, 1e12, _gp_tree_size(tree))
+        g = _gp_eval(tree, F_tr)
+        if g.shape != y_tr_fit.shape or not np.all(np.isfinite(g)):
+            return (1e12, 1.0, 0.0, 1e12, _gp_tree_size(tree))
+        if float(np.max(np.abs(g))) > 1e8:
+            return (1e12, 1.0, 0.0, 1e12, _gp_tree_size(tree))
+        denom = float(np.dot(g, g))
+        if denom <= 1e-18:
+            return (1e12, 1.0, 0.0, 1e12, _gp_tree_size(tree))
+        amp = float(np.dot(g, y_tr_fit) / denom)
+        if not math.isfinite(amp) or abs(amp) > 1e8:
+            return (1e12, 1.0, 0.0, 1e12, _gp_tree_size(tree))
+        pred = (amp * g) * scale_tr
+        if not np.all(np.isfinite(pred)):
+            return (1e12, 1.0, 0.0, 1e12, _gp_tree_size(tree))
+        mse = float(np.mean((y_tr_orig - pred) ** 2))
+        rmse = math.sqrt(max(mse, 0.0))
+        size = _gp_tree_size(tree)
+        fitness = (rmse / y_scale_norm) + parsimony_w * size
+        return (fitness, amp, 0.0, rmse, size)
+
+    # Ramped half-and-half initialization (unique variable-bearing trees).
+    population: list[tuple[Any, ...]] = []
+    init_keys: set[str] = set()
+    attempts = 0
+    while len(population) < pop_size and attempts < pop_size * 4:
+        attempts += 1
+        i = len(population)
+        d = 2 + (i % max(1, max_depth - 1))
+        grow = (i % 2 == 0)
+        cand = _gp_random_tree(rng, n_vars, min(d, max_depth), grow=grow)
+        if not _has_var(cand):
+            continue
+        ck = _gp_tree_key(cand)
+        if ck not in init_keys:
+            init_keys.add(ck)
+            population.append(cand)
+    while len(population) < pop_size:
+        population.append(_gp_random_tree(rng, n_vars, max_depth, grow=True))
+
+    # Track top diverse trees across evolution (keep both raw-accuracy and penalized elites).
+    hall_of_fame: dict[str, tuple[float, tuple[Any, ...], float]] = {}
+
+    for _gen in range(generations):
+        scored: list[tuple[float, tuple[Any, ...], float, float, int]] = []
+        for ind in population:
+            fit, amp, _b, rmse, sz = _fit_tree(ind)
+            scored.append((fit, ind, amp, rmse, sz))
+            if fit < 1e11:
+                k = _gp_tree_key(ind)
+                prev = hall_of_fame.get(k)
+                if prev is None or fit < prev[0]:
+                    hall_of_fame[k] = (fit, ind, amp)
+        scored.sort(key=lambda t: t[0])
+
+        # Keep HoF bounded for speed.
+        if len(hall_of_fame) > 50:
+            top_items = sorted(hall_of_fame.items(), key=lambda kv: kv[1][0])[:35]
+            hall_of_fame = dict(top_items)
+
+        # Early stop when near-exact low-complexity law is already found.
+        best_fit, _bi, _ba, best_rmse, best_sz = scored[0]
+        if (best_rmse / y_scale_norm) < 1e-4 and best_sz <= 14:
+            break
+
+        # Elitism: preserve top 6 distinct trees.
+        next_pop: list[tuple[Any, ...]] = []
+        seen_keys: set[str] = set()
+        for _fit, ind, _amp, _rmse, _sz in scored:
+            k = _gp_tree_key(ind)
+            if k not in seen_keys:
+                next_pop.append(ind)
+                seen_keys.add(k)
+            if len(next_pop) >= 6:
+                break
+
+        def _tournament() -> tuple[Any, ...]:
+            idxs = rng.integers(0, len(scored), size=min(3, len(scored)))
+            best_t = min((scored[int(ix)] for ix in idxs), key=lambda t: t[0])
+            return best_t[1]
+
+        repro_tries = 0
+        while len(next_pop) < pop_size and repro_tries < pop_size * 5:
+            repro_tries += 1
+            r = rng.random()
+            if r < 0.55:
+                child = _gp_crossover(rng, _tournament(), _tournament(), max_depth)
+                if rng.random() < 0.45:
+                    child = _gp_mutate(rng, child, n_vars, max_depth)
+            elif r < 0.85:
+                child = _gp_mutate(rng, _tournament(), n_vars, max_depth)
+            else:
+                child = _gp_random_tree(rng, n_vars, max_depth, grow=True)
+            if _gp_tree_depth(child) <= max_depth and _has_var(child):
+                ck = _gp_tree_key(child)
+                if ck not in seen_keys or repro_tries > pop_size * 3:
+                    seen_keys.add(ck)
+                    next_pop.append(child)
+        population = next_pop
+
+    if not hall_of_fame:
+        return []
+
+    top_candidates = sorted(hall_of_fame.values(), key=lambda item: item[0])[:8]
+    n_tr = float(len(y_tr_orig))
+    results: list[dict[str, Any]] = []
+
+    for _fit, tree, amp_init in top_candidates:
+        raw_consts: list[float] = []
+        _gp_extract_consts(tree, raw_consts)
+        p0 = np.array([amp_init] + raw_consts, dtype=float)
+        p0 = np.clip(np.where(np.isfinite(p0), p0, 1.0), -1e4, 1e4)
+        lb = np.full_like(p0, -1e4)
+        ub = np.full_like(p0, 1e4)
+
+        def _residuals(theta: np.ndarray) -> np.ndarray:
+            amp = float(theta[0])
+            c_vals = [float(v) for v in theta[1:]]
+            g = _gp_eval(tree, F_tr, const_override=c_vals, cursor=[0])
+            pred = (amp * g) * scale_tr
+            if not np.all(np.isfinite(pred)):
+                return np.full_like(y_tr_orig, 1e6)
+            return pred - y_tr_orig
+
+        best_theta = p0
+        try:
+            opt = least_squares(
+                _residuals,
+                p0,
+                bounds=(lb, ub),
+                method="trf",
+                max_nfev=40,
+            )
+            if np.all(np.isfinite(opt.x)):
+                best_theta = opt.x
+        except Exception:
+            pass
+
+        amp_opt = float(best_theta[0])
+        c_opt = [float(v) for v in best_theta[1:]]
+        polished_tree = _gp_inject_consts(tree, c_opt, [0])
+
+        g_tr = _gp_eval(polished_tree, F_tr)
+        g_ho = _gp_eval(polished_tree, F_ho)
+        pred_tr = (amp_opt * g_tr) * scale_tr
+        pred_ho = (amp_opt * g_ho) * scale_ho
+        if not (np.all(np.isfinite(pred_tr)) and np.all(np.isfinite(pred_ho))):
+            continue
+
+        train_mse = float(np.mean((y_tr_orig - pred_tr) ** 2))
+        hold_mse = float(np.mean((y_ho_orig - pred_ho) ** 2))
+        train_rmse = math.sqrt(max(train_mse, 0.0))
+        hold_rmse = math.sqrt(max(hold_mse, 0.0))
+        hold_r2 = _r2_score(y_ho_orig, pred_ho)
+        complexity = _gp_tree_size(polished_tree)
+        bic = float(n_tr * math.log(max(train_mse, 1e-18)) + complexity * math.log(max(n_tr, 2.0)))
+
+        try:
+            raw_sym = sp.Float(float(f"{amp_opt:.6g}")) * _gp_to_sympy(polished_tree, feat_exprs) * target_scale_expr
+            sym_expr = _round_expr_coeffs(raw_sym)
+            try:
+                formula = sp.sstr(sp.simplify(sym_expr))
+            except Exception:
+                formula = sp.sstr(sym_expr)
+        except Exception:
+            formula = f"{amp_opt:.4g} * {_gp_tree_key(polished_tree)}"
+
+        results.append(
+            {
+                "method_used": "gp",
+                "terms": list(feat_names),
+                "coefficients": {"outer_scale": amp_opt},
+                "formula": formula,
+                "complexity": complexity,
+                "train_rmse": train_rmse,
+                "holdout_rmse": hold_rmse,
+                "holdout_r2": hold_r2,
+                "bic": bic,
+            }
+        )
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Weak-Form & Finite-Difference SINDy-PDE Discovery
+# ---------------------------------------------------------------------------
+
+def _trapz_weights_1d(z: np.ndarray) -> np.ndarray:
+    n = z.shape[0]
+    w = np.zeros(n, dtype=float)
+    if n < 2:
+        return np.ones(n, dtype=float)
+    dz = np.diff(z)
+    w[0] = 0.5 * dz[0]
+    w[-1] = 0.5 * dz[-1]
+    if n > 2:
+        w[1:-1] = 0.5 * (dz[:-1] + dz[1:])
+    return w
+
+
+def _bump_deriv_fns(p: int, max_order: int) -> list[Callable[[np.ndarray], np.ndarray]]:
+    s = sp.Symbol("s")
+    base = (1 - s ** 2) ** int(p)
+    fns: list[Callable[[np.ndarray], np.ndarray]] = []
+    for m in range(max_order + 1):
+        dm = sp.diff(base, s, m)
+        fns.append(sp.lambdify(s, dm, modules="numpy"))
+    return fns
+
+
+def _savgol_deriv(arr: np.ndarray, coord: np.ndarray, axis: int, deriv: int = 1) -> np.ndarray:
+    from scipy.signal import savgol_filter
+
+    n = arr.shape[axis]
+    spacing = float(np.mean(np.diff(coord))) if n >= 2 else 1.0
+    if abs(spacing) < 1e-12:
+        spacing = 1.0
+    if n >= 5 and deriv < min(3, n):
+        win = min(7, n if n % 2 == 1 else n - 1)
+        poly = min(3, win - 1)
+        if poly < deriv:
+            poly = deriv
+        if win > poly:
+            return savgol_filter(arr, window_length=win, polyorder=poly, deriv=deriv, delta=spacing, axis=axis)
+    out = arr
+    for _ in range(deriv):
+        out = np.gradient(out, coord, axis=axis)
+    return out
+
+
+def _fit_sparse_library(
+    Phi: np.ndarray,
+    y: np.ndarray,
+    lib_names: list[str],
+    *,
+    lhs_label: str,
+    holdout_frac: float,
+    max_terms: int,
+    seed: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    n_eq, n_lib = Phi.shape
+    hf = float(np.clip(float(holdout_frac), 0.05, 0.5))
+    n_hold = max(2, min(n_eq - 3, int(round(n_eq * hf))))
+    rng = np.random.default_rng(int(seed))
+    perm = rng.permutation(n_eq)
+    ho_idx = perm[:n_hold]
+    tr_idx = perm[n_hold:]
+
+    Phi_tr = Phi[tr_idx]
+    Phi_ho = Phi[ho_idx]
+    y_tr = y[tr_idx]
+    y_ho = y[ho_idx]
+    k_max = max(1, min(int(max_terms), n_lib))
+
+    col_norms = np.linalg.norm(Phi_tr, axis=0)
+    col_norms = np.where(col_norms > 1e-15, col_norms, 1.0)
+    Phi_tr_n = Phi_tr / col_norms
+
+    subsets: set[tuple[int, ...]] = set()
+    # STLSQ across sparsity thresholds.
+    for thresh in (0.0, 1e-3, 1e-2, 2.5e-2, 5e-2, 0.1, 0.2):
+        active = np.ones(n_lib, dtype=bool)
+        for _ in range(10):
+            idx_act = np.where(active)[0]
+            if idx_act.size == 0:
+                break
+            coef_n, *_ = np.linalg.lstsq(Phi_tr_n[:, idx_act], y_tr, rcond=None)
+            max_c = float(np.max(np.abs(coef_n))) if coef_n.size else 0.0
+            if max_c <= 1e-18:
+                break
+            keep = np.abs(coef_n) >= thresh * max_c
+            if int(np.sum(keep)) == int(idx_act.size):
+                break
+            new_act = np.zeros(n_lib, dtype=bool)
+            new_act[idx_act[keep]] = True
+            active = new_act
+        idx_act = np.where(active)[0]
+        if idx_act.size == 0:
+            continue
+        coef_n, *_ = np.linalg.lstsq(Phi_tr_n[:, idx_act], y_tr, rcond=None)
+        if idx_act.size > k_max:
+            top = np.argsort(np.abs(coef_n))[::-1][:k_max]
+            idx_act = np.sort(idx_act[top])
+        subsets.add(tuple(int(i) for i in idx_act))
+
+    # Forward greedy orthogonal subset selection up to max_terms.
+    greedy: list[int] = []
+    max_g = min(k_max, n_lib, max(1, len(tr_idx) - 1))
+    for _ in range(max_g):
+        best_j: int | None = None
+        best_rss = float("inf")
+        for j in range(n_lib):
+            if j in greedy:
+                continue
+            trial = greedy + [j]
+            coef_n, *_ = np.linalg.lstsq(Phi_tr_n[:, trial], y_tr, rcond=None)
+            resid = y_tr - Phi_tr_n[:, trial] @ coef_n
+            rss = float(np.sum(resid ** 2))
+            if rss < best_rss - 1e-18:
+                best_rss = rss
+                best_j = j
+        if best_j is None:
+            break
+        greedy.append(best_j)
+        subsets.add(tuple(sorted(greedy)))
+
+    n_tr = float(len(tr_idx))
+    evaluated: list[dict[str, Any]] = []
+    for subset in sorted(subsets):
+        idx_arr = np.array(subset, dtype=int)
+        coef_n, *_ = np.linalg.lstsq(Phi_tr_n[:, idx_arr], y_tr, rcond=None)
+        coef = coef_n / col_norms[idx_arr]
+        if not np.all(np.isfinite(coef)):
+            continue
+        pred_tr = Phi_tr[:, idx_arr] @ coef
+        pred_ho = Phi_ho[:, idx_arr] @ coef
+        tr_mse = float(np.mean((y_tr - pred_tr) ** 2))
+        ho_mse = float(np.mean((y_ho - pred_ho) ** 2))
+        tr_rmse = math.sqrt(max(tr_mse, 0.0))
+        ho_rmse = math.sqrt(max(ho_mse, 0.0))
+        ho_r2 = _r2_score(y_ho, pred_ho)
+        complexity = len(subset)
+        bic = float(n_tr * math.log(max(tr_mse, 1e-18)) + complexity * math.log(max(n_tr, 2.0)))
+
+        # Drop negligible standardized noise-fit terms only for scoring display.
+        max_cn = float(np.max(np.abs(coef_n))) if coef_n.size else 0.0
+        terms_out: list[str] = []
+        coeffs_map: dict[str, float] = {}
+        rhs_pieces: list[str] = []
+        for idx_k, cv, cn in zip(subset, coef, coef_n):
+            tname = lib_names[idx_k]
+            cf = float(cv)
+            terms_out.append(tname)
+            coeffs_map[tname] = cf
+            if max_cn > 0.0 and abs(float(cn)) < 1e-9 * max_cn:
+                continue
+            if not rhs_pieces:
+                rhs_pieces.append(f"{cf:.4g}" if tname == "1" else f"{cf:.4g}*{tname}")
+            else:
+                sign = "+" if cf >= 0 else "-"
+                rhs_pieces.append(
+                    f" {sign} {abs(cf):.4g}" if tname == "1" else f" {sign} {abs(cf):.4g}*{tname}"
+                )
+        rhs_str = "".join(rhs_pieces) if rhs_pieces else "0"
+        evaluated.append(
+            {
+                "terms": terms_out,
+                "coefficients": coeffs_map,
+                "formula": f"{lhs_label} = {rhs_str}",
+                "complexity": complexity,
+                "train_rmse": tr_rmse,
+                "holdout_rmse": ho_rmse,
+                "holdout_r2": ho_r2,
+                "bic": bic,
+                "min_rel_contrib": (float(np.min(np.abs(coef_n))) / max_cn) if max_cn > 0 else 0.0,
+            }
+        )
+
+    if not evaluated:
+        msg = "SCIENTIA_PDE_FAILED: no finite PDE candidate models could be fitted."
+        _fail(msg)
+        raise RuntimeError(msg)
+
+    # Filter tiny spurious noise-fitting terms when a cleaner high-R2 subset exists.
+    clean_cands = [e for e in evaluated if e["min_rel_contrib"] >= 0.03]
+    sel_pool = clean_cands if clean_cands else evaluated
+
+    best_bic = min(sel_pool, key=lambda e: (e["bic"], e["complexity"], e["holdout_rmse"]))
+
+    pareto: list[dict[str, Any]] = []
+    for i, a in enumerate(evaluated):
+        dominated = any(
+            j != i
+            and b["complexity"] <= a["complexity"]
+            and b["holdout_rmse"] <= a["holdout_rmse"] + 1e-12
+            and (b["complexity"] < a["complexity"] or b["holdout_rmse"] < a["holdout_rmse"] - 1e-12)
+            for j, b in enumerate(evaluated)
+        )
+        if not dominated:
+            pareto.append(a)
+    pareto.sort(key=lambda e: (e["complexity"], e["holdout_rmse"]))
+
+    return best_bic, pareto
+
+
+def discover_pde(
+    u: Any,
+    coords: tuple[Any, ...],
+    var_name: str = "u",
+    method: str = "auto",
+    poly_order: int = 2,
+    max_deriv: int = 3,
+    holdout_frac: float = 0.2,
+    max_terms: int = 4,
+    n_test_funcs: int = 64,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Discover a 1D or 2D spatiotemporal PDE using Weak-Form SINDy (or SavGol FD)."""
+    clean_method = str(method or "auto").strip().lower()
+    if clean_method not in ("auto", "weak", "fd"):
+        msg = f"SCIENTIA_INVALID_INPUT: method={method!r} must be one of ('auto', 'weak', 'fd')."
+        _fail(msg)
+        raise ValueError(msg)
+
+    u_arr = np.asarray(u, dtype=float)
+    if u_arr.ndim not in (2, 3):
+        msg = f"SCIENTIA_INVALID_INPUT: u must be 2D (nt, nx) or 3D (nt, ny, nx); got shape {u_arr.shape}."
+        _fail(msg)
+        raise ValueError(msg)
+    if len(coords) != u_arr.ndim:
+        msg = f"SCIENTIA_INVALID_INPUT: len(coords)={len(coords)} must match u.ndim={u_arr.ndim}."
+        _fail(msg)
+        raise ValueError(msg)
+    if not np.all(np.isfinite(u_arr)):
+        msg = "SCIENTIA_INVALID_INPUT: u must contain only finite numeric values."
+        _fail(msg)
+        raise ValueError(msg)
+
+    coord_arrs = [np.asarray(c, dtype=float).reshape(-1) for c in coords]
+    for ax, c_arr in enumerate(coord_arrs):
+        if c_arr.shape[0] != u_arr.shape[ax] or c_arr.shape[0] < 5:
+            msg = f"SCIENTIA_INVALID_INPUT: coord[{ax}] length {c_arr.shape[0]} invalid for axis shape {u_arr.shape[ax]}."
+            _fail(msg)
+            raise ValueError(msg)
+
+    spatial_dim = u_arr.ndim - 1
+    vname = _safe_ident(var_name, "u")
+    p_ord = max(1, min(3, int(poly_order)))
+    d_max = max(1, min(3, int(max_deriv)))
+    n_tf = max(12, int(n_test_funcs))
+    use_weak = clean_method in ("auto", "weak") and all(s >= 12 for s in u_arr.shape)
+    method_used = "weak" if use_weak else "fd"
+    rng = np.random.default_rng(int(seed))
+
+    if spatial_dim == 1:
+        t, x = coord_arrs
+        nt, nx = u_arr.shape
+        lib_names: list[str] = ["1"]
+        for k in range(1, p_ord + 1):
+            lib_names.append(vname if k == 1 else f"{vname}**{k}")
+        deriv_labels = [f"{vname}_x", f"{vname}_xx", f"{vname}_xxx"][:d_max]
+        lib_names.extend(deriv_labels)
+        lib_names.append(f"{vname}*{vname}_x")
+        if p_ord >= 2:
+            lib_names.append(f"{vname}**2*{vname}_x")
+        if d_max >= 2:
+            lib_names.append(f"{vname}*{vname}_xx")
+        lib_names.append(f"({vname}_x)**2")
+
+        if use_weak:
+            p_bump = d_max + 1
+            bfns = _bump_deriv_fns(p_bump, d_max)
+            u_x_sm = _savgol_deriv(u_arr, x, axis=1, deriv=1)
+            wt_span = max(6, min(nt - 1, int(round(0.45 * nt))))
+            wx_span = max(8, min(nx - 1, int(round(0.45 * nx))))
+
+            centers_u = _lhs_unit(n_tf, 2, rng)
+            t0_all = np.round(centers_u[:, 0] * max(nt - 1 - wt_span, 0)).astype(int)
+            x0_all = np.round(centers_u[:, 1] * max(nx - 1 - wx_span, 0)).astype(int)
+
+            rows_phi: list[np.ndarray] = []
+            rows_y: list[float] = []
+            for i0t, i0x in zip(t0_all, x0_all):
+                i1t = min(nt - 1, int(i0t) + wt_span)
+                i1x = min(nx - 1, int(i0x) + wx_span)
+                if (i1t - i0t) < 4 or (i1x - i0x) < 4:
+                    continue
+                t_sub = t[int(i0t) : i1t + 1]
+                x_sub = x[int(i0x) : i1x + 1]
+                # Snap center and half-width to exact grid endpoints so phi and
+                # all derivatives vanish identically at the subdomain boundary.
+                tc = 0.5 * (float(t_sub[0]) + float(t_sub[-1]))
+                ht = 0.5 * (float(t_sub[-1]) - float(t_sub[0]))
+                xc = 0.5 * (float(x_sub[0]) + float(x_sub[-1]))
+                hx = 0.5 * (float(x_sub[-1]) - float(x_sub[0]))
+                if ht <= 1e-12 or hx <= 1e-12:
+                    continue
+                wt = _trapz_weights_1d(t_sub)
+                wx = _trapz_weights_1d(x_sub)
+                W = wt[:, None] * wx[None, :]
+                tau = np.clip((t_sub - tc) / ht, -1.0, 1.0)
+                xi = np.clip((x_sub - xc) / hx, -1.0, 1.0)
+
+                b0t = bfns[0](tau)[:, None]
+                b1t = (bfns[1](tau) / ht)[:, None]
+                b0x = bfns[0](xi)[None, :]
+                b1x = (bfns[1](xi) / hx)[None, :]
+                b2x = (bfns[2](xi) / (hx ** 2))[None, :] if d_max >= 2 else None
+                b3x = (bfns[3](xi) / (hx ** 3))[None, :] if d_max >= 3 else None
+
+                phi = b0t * b0x
+                phi_t = b1t * b0x
+                phi_x = b0t * b1x
+                u_sub = u_arr[int(i0t) : i1t + 1, int(i0x) : i1x + 1]
+                u2_sub = u_sub ** 2
+                ux_sub = u_x_sm[int(i0t) : i1t + 1, int(i0x) : i1x + 1]
+
+                y_val = -float(np.sum(W * phi_t * u_sub))
+                feats: list[float] = [float(np.sum(W * phi))]
+                for k in range(1, p_ord + 1):
+                    feats.append(float(np.sum(W * phi * (u_sub ** k))))
+                feats.append(-float(np.sum(W * phi_x * u_sub)))
+                if d_max >= 2 and b2x is not None:
+                    phi_xx = b0t * b2x
+                    feats.append(float(np.sum(W * phi_xx * u_sub)))
+                if d_max >= 3 and b3x is not None:
+                    phi_xxx = b0t * b3x
+                    feats.append(-float(np.sum(W * phi_xxx * u_sub)))
+                # Conservative nonlinear fluxes.
+                feats.append(-0.5 * float(np.sum(W * phi_x * u2_sub)))
+                if p_ord >= 2:
+                    feats.append(-(1.0 / 3.0) * float(np.sum(W * phi_x * (u_sub ** 3))))
+                if d_max >= 2 and b2x is not None:
+                    phi_xx = b0t * b2x
+                    ux2_int = float(np.sum(W * phi * (ux_sub ** 2)))
+                    feats.append(0.5 * float(np.sum(W * phi_xx * u2_sub)) - ux2_int)
+                feats.append(float(np.sum(W * phi * (ux_sub ** 2))))
+
+                if all(math.isfinite(fv) for fv in feats) and math.isfinite(y_val):
+                    rows_phi.append(np.array(feats, dtype=float))
+                    rows_y.append(y_val)
+
+            Phi = np.vstack(rows_phi) if rows_phi else np.empty((0, len(lib_names)))
+            y_vec = np.array(rows_y, dtype=float)
+        else:
+            u_sm = _savgol_deriv(u_arr, x, axis=1, deriv=0)
+            u_t = _savgol_deriv(u_sm, t, axis=0, deriv=1)
+            u_x = _savgol_deriv(u_sm, x, axis=1, deriv=1)
+            u_xx = _savgol_deriv(u_sm, x, axis=1, deriv=2) if d_max >= 2 else None
+            u_xxx = _savgol_deriv(u_sm, x, axis=1, deriv=3) if d_max >= 3 else None
+            sl = (slice(1, -1), slice(2, -2)) if (nt > 4 and nx > 6) else (slice(None), slice(None))
+            us = u_sm[sl].ravel()
+            uxs = u_x[sl].ravel()
+            cols: list[np.ndarray] = [np.ones_like(us)]
+            for k in range(1, p_ord + 1):
+                cols.append(us ** k)
+            cols.append(uxs)
+            if d_max >= 2 and u_xx is not None:
+                cols.append(u_xx[sl].ravel())
+            if d_max >= 3 and u_xxx is not None:
+                cols.append(u_xxx[sl].ravel())
+            cols.append(us * uxs)
+            if p_ord >= 2:
+                cols.append((us ** 2) * uxs)
+            if d_max >= 2 and u_xx is not None:
+                cols.append(us * u_xx[sl].ravel())
+            cols.append(uxs ** 2)
+            Phi = np.column_stack(cols)
+            y_vec = u_t[sl].ravel()
+    else:
+        t, y_ax, x = coord_arrs
+        nt, ny, nx = u_arr.shape
+        lib_names = ["1", vname]
+        if p_ord >= 2:
+            lib_names.append(f"{vname}**2")
+        lib_names.extend([f"{vname}_x", f"{vname}_y"])
+        if d_max >= 2:
+            lib_names.extend([f"{vname}_xx", f"{vname}_yy", f"laplacian({vname})"])
+        lib_names.extend([f"{vname}*{vname}_x", f"{vname}*{vname}_y"])
+        if d_max >= 2:
+            lib_names.append(f"{vname}*laplacian({vname})")
+
+        if use_weak:
+            p_bump = d_max + 1
+            bfns = _bump_deriv_fns(p_bump, max(2, d_max))
+            u_x_sm = _savgol_deriv(u_arr, x, axis=2, deriv=1)
+            u_y_sm = _savgol_deriv(u_arr, y_ax, axis=1, deriv=1)
+
+            wt_span = max(8, min(nt - 1, int(round(0.50 * nt))))
+            wy_span = max(8, min(ny - 1, int(round(0.50 * ny))))
+            wx_span = max(8, min(nx - 1, int(round(0.50 * nx))))
+
+            centers_u = _lhs_unit(n_tf, 3, rng)
+            t0_all = np.round(centers_u[:, 0] * max(nt - 1 - wt_span, 0)).astype(int)
+            y0_all = np.round(centers_u[:, 1] * max(ny - 1 - wy_span, 0)).astype(int)
+            x0_all = np.round(centers_u[:, 2] * max(nx - 1 - wx_span, 0)).astype(int)
+
+            rows_phi = []
+            rows_y = []
+            for i0t, i0y, i0x in zip(t0_all, y0_all, x0_all):
+                i1t = min(nt - 1, int(i0t) + wt_span)
+                i1y = min(ny - 1, int(i0y) + wy_span)
+                i1x = min(nx - 1, int(i0x) + wx_span)
+                if (i1t - i0t) < 4 or (i1y - i0y) < 4 or (i1x - i0x) < 4:
+                    continue
+                t_sub = t[int(i0t) : i1t + 1]
+                y_sub = y_ax[int(i0y) : i1y + 1]
+                x_sub = x[int(i0x) : i1x + 1]
+                tc = 0.5 * (float(t_sub[0]) + float(t_sub[-1]))
+                ht = 0.5 * (float(t_sub[-1]) - float(t_sub[0]))
+                yc = 0.5 * (float(y_sub[0]) + float(y_sub[-1]))
+                hy = 0.5 * (float(y_sub[-1]) - float(y_sub[0]))
+                xc = 0.5 * (float(x_sub[0]) + float(x_sub[-1]))
+                hx = 0.5 * (float(x_sub[-1]) - float(x_sub[0]))
+                if ht <= 1e-12 or hy <= 1e-12 or hx <= 1e-12:
+                    continue
+                W = (
+                    _trapz_weights_1d(t_sub)[:, None, None]
+                    * _trapz_weights_1d(y_sub)[None, :, None]
+                    * _trapz_weights_1d(x_sub)[None, None, :]
+                )
+                tau = np.clip((t_sub - tc) / ht, -1.0, 1.0)
+                eta = np.clip((y_sub - yc) / hy, -1.0, 1.0)
+                xi = np.clip((x_sub - xc) / hx, -1.0, 1.0)
+
+                b0t = bfns[0](tau)[:, None, None]
+                b1t = (bfns[1](tau) / ht)[:, None, None]
+                b0y = bfns[0](eta)[None, :, None]
+                b1y = (bfns[1](eta) / hy)[None, :, None]
+                b2y = (bfns[2](eta) / (hy ** 2))[None, :, None]
+                b0x = bfns[0](xi)[None, None, :]
+                b1x = (bfns[1](xi) / hx)[None, None, :]
+                b2x = (bfns[2](xi) / (hx ** 2))[None, None, :]
+
+                phi = b0t * b0y * b0x
+                phi_t = b1t * b0y * b0x
+                phi_y = b0t * b1y * b0x
+                phi_x = b0t * b0y * b1x
+                phi_yy = b0t * b2y * b0x
+                phi_xx = b0t * b0y * b2x
+                phi_lap = phi_xx + phi_yy
+
+                u_sub = u_arr[int(i0t) : i1t + 1, int(i0y) : i1y + 1, int(i0x) : i1x + 1]
+                u2_sub = u_sub ** 2
+                ux_sub = u_x_sm[int(i0t) : i1t + 1, int(i0y) : i1y + 1, int(i0x) : i1x + 1]
+                uy_sub = u_y_sm[int(i0t) : i1t + 1, int(i0y) : i1y + 1, int(i0x) : i1x + 1]
+
+                y_val = -float(np.sum(W * phi_t * u_sub))
+                feats = [float(np.sum(W * phi)), float(np.sum(W * phi * u_sub))]
+                if p_ord >= 2:
+                    feats.append(float(np.sum(W * phi * u2_sub)))
+                feats.append(-float(np.sum(W * phi_x * u_sub)))
+                feats.append(-float(np.sum(W * phi_y * u_sub)))
+                if d_max >= 2:
+                    feats.append(float(np.sum(W * phi_xx * u_sub)))
+                    feats.append(float(np.sum(W * phi_yy * u_sub)))
+                    feats.append(float(np.sum(W * phi_lap * u_sub)))
+                feats.append(-0.5 * float(np.sum(W * phi_x * u2_sub)))
+                feats.append(-0.5 * float(np.sum(W * phi_y * u2_sub)))
+                if d_max >= 2:
+                    grad_sq_int = float(np.sum(W * phi * (ux_sub ** 2 + uy_sub ** 2)))
+                    feats.append(0.5 * float(np.sum(W * phi_lap * u2_sub)) - grad_sq_int)
+
+                if all(math.isfinite(fv) for fv in feats) and math.isfinite(y_val):
+                    rows_phi.append(np.array(feats, dtype=float))
+                    rows_y.append(y_val)
+
+            Phi = np.vstack(rows_phi) if rows_phi else np.empty((0, len(lib_names)))
+            y_vec = np.array(rows_y, dtype=float)
+        else:
+            u_t = _savgol_deriv(u_arr, t, axis=0, deriv=1)
+            u_y = _savgol_deriv(u_arr, y_ax, axis=1, deriv=1)
+            u_x = _savgol_deriv(u_arr, x, axis=2, deriv=1)
+            u_yy = _savgol_deriv(u_arr, y_ax, axis=1, deriv=2) if d_max >= 2 else None
+            u_xx = _savgol_deriv(u_arr, x, axis=2, deriv=2) if d_max >= 2 else None
+            sl = (slice(1, -1), slice(1, -1), slice(1, -1))
+            us = u_arr[sl].ravel()
+            uxs = u_x[sl].ravel()
+            uys = u_y[sl].ravel()
+            cols = [np.ones_like(us), us]
+            if p_ord >= 2:
+                cols.append(us ** 2)
+            cols.extend([uxs, uys])
+            if d_max >= 2 and u_xx is not None and u_yy is not None:
+                xxs = u_xx[sl].ravel()
+                yys = u_yy[sl].ravel()
+                cols.extend([xxs, yys, xxs + yys])
+            cols.extend([us * uxs, us * uys])
+            if d_max >= 2 and u_xx is not None and u_yy is not None:
+                cols.append(us * (u_xx[sl].ravel() + u_yy[sl].ravel()))
+            Phi = np.column_stack(cols)
+            y_vec = u_t[sl].ravel()
+
+    if Phi.shape[0] < 8:
+        msg = f"SCIENTIA_PDE_FAILED: insufficient valid equations ({Phi.shape[0]}) for PDE regression."
+        _fail(msg)
+        raise RuntimeError(msg)
+
+    best, pareto = _fit_sparse_library(
+        Phi,
+        y_vec,
+        lib_names,
+        lhs_label=f"{vname}_t",
+        holdout_frac=holdout_frac,
+        max_terms=max_terms,
+        seed=seed,
+    )
+    result = _to_json_safe(
+        {
+            "event_type": "SCIENTIA_DISCOVERED_PDE",
+            "var_name": vname,
+            "dimension": spatial_dim,
+            "method_used": method_used,
+            "formula": best["formula"],
+            "terms": best["terms"],
+            "coefficients": best["coefficients"],
+            "complexity": best["complexity"],
+            "train_rmse": best["train_rmse"],
+            "holdout_rmse": best["holdout_rmse"],
+            "holdout_r2": best["holdout_r2"],
+            "bic": best["bic"],
+            "n_equations": int(Phi.shape[0]),
+            "pareto_front": [
+                {
+                    "formula": p["formula"],
+                    "complexity": p["complexity"],
+                    "holdout_rmse": p["holdout_rmse"],
+                    "holdout_r2": p["holdout_r2"],
+                    "bic": p["bic"],
+                }
+                for p in pareto
+            ],
+        }
+    )
+    _record(result)
+    print(
+        f"[PASS] Scientia discover_pde ({method_used}, {spatial_dim}D): {result['formula']} "
+        f"(holdout_R2={result['holdout_r2']:.5f}, terms={result['complexity']}, BIC={result['bic']:.2f})"
+    )
+    return result

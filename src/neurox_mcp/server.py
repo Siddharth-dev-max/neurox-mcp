@@ -65,7 +65,9 @@ _SERVER_INSTRUCTIONS = (
     "Scientia extension: effort_level='Scientia' inherits all Ultra floors and additionally "
     "requires a grounded novelty gap (`neurox_check.declare_novelty_gap(...)` -> "
     "NOVELTY_GAP_REQUIRED) plus at least one scientific discovery artifact via "
-    "`neurox_check.discover_law(...)`, `neurox_check.design_experiment(...)`, or "
+    "`neurox_check.discover_law(..., mode='auto'|'stlsq'|'gp')`, "
+    "`neurox_check.discover_pde(..., method='auto'|'weak'|'fd')`, "
+    "`neurox_check.design_experiment(...)`, or "
     "`neurox_check.test_conjecture(...)` (SCIENTIA_DISCOVERY_REQUIRED), rendered in the "
     "HTML Dossier's Scientia Discovery Ledger."
 )

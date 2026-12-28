@@ -243,6 +243,7 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
 
     gaps = [r for r in records if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"]
     laws = [r for r in records if r.get("event_type") == "SCIENTIA_DISCOVERED_LAW"]
+    pdes = [r for r in records if r.get("event_type") == "SCIENTIA_DISCOVERED_PDE"]
     conjs = [r for r in records if r.get("event_type") == "SCIENTIA_CONJECTURE"]
     exps = [r for r in records if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"]
 
@@ -264,6 +265,7 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
     if laws:
         l_rows = "".join(
             f"<tr><td><code>{_esc(lw.get('formula'))}</code></td>"
+            f"<td><span class='badge badge-info'>{_esc(lw.get('method_used') or 'stlsq')}</span></td>"
             f"<td>{_fmt_num(lw.get('holdout_r2'))}</td>"
             f"<td>{_fmt_num(lw.get('holdout_rmse'))}</td>"
             f"<td>{_esc(lw.get('complexity'))}</td>"
@@ -272,9 +274,25 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
         )
         parts.append(
             "<h3>Discovered Scaling Laws</h3>"
-            "<table><thead><tr><th>Formula</th><th>Holdout R²</th><th>Holdout RMSE</th>"
+            "<table><thead><tr><th>Formula</th><th>Method</th><th>Holdout R²</th><th>Holdout RMSE</th>"
             "<th>Complexity</th><th>Pi Groups</th></tr></thead>"
             f"<tbody>{l_rows}</tbody></table>"
+        )
+    if pdes:
+        p_rows = "".join(
+            f"<tr><td><code>{_esc(pd.get('formula'))}</code></td>"
+            f"<td>{_esc(pd.get('dimension'))}D</td>"
+            f"<td><span class='badge badge-info'>{_esc(pd.get('method_used') or 'weak')}</span></td>"
+            f"<td>{_fmt_num(pd.get('holdout_r2'))}</td>"
+            f"<td>{_fmt_num(pd.get('holdout_rmse'))}</td>"
+            f"<td>{_esc(pd.get('complexity'))}</td></tr>"
+            for pd in pdes
+        )
+        parts.append(
+            "<h3>Discovered PDEs</h3>"
+            "<table><thead><tr><th>Equation</th><th>Dim</th><th>Method</th>"
+            "<th>Holdout R²</th><th>Holdout RMSE</th><th>Complexity</th></tr></thead>"
+            f"<tbody>{p_rows}</tbody></table>"
         )
     if conjs:
         c_rows = []
