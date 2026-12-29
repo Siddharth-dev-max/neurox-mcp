@@ -67,19 +67,19 @@ Every invalid or gated transition — out-of-order tool calls, stale revisions, 
 
 ### One-Command Quick Install (Recommended)
 
-Run the bundled installer from the repository root. It automatically installs `uv` if missing, builds a clean machine-native `.venv` from `uv.lock` with the full `[science]` solver stack, verifies the package, and prints your ready-to-paste MCP client JSON config with your exact local path filled in:
+Run the bundled installer from the repository root. It automatically installs `uv` if missing, builds a clean machine-native `.venv` from `uv.lock` with the full `[science]` solver stack, verifies the package, installs all `/neurox-*` slash-command skills globally into `~/.gemini/config/skills/<name>/SKILL.md` (so they work in **every** Antigravity project, not just this folder), and prints your ready-to-paste MCP client JSON config with your exact local path filled in:
 
 **Windows (PowerShell):**
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
-*(Optional flags: `-CoreOnly` for the lightweight core stack without optional `[science]` solvers; `-WithDev` to include `pytest`.)*
+*(Optional flags: `-CoreOnly` for the lightweight core stack without optional `[science]` solvers; `-WithDev` to include `pytest`; `-SkipGlobalSkills` to skip installing global `/neurox-*` skills.)*
 
 **macOS / Linux:**
 ```bash
 chmod +x install.sh && ./install.sh
 ```
-*(Optional flags: `--core-only` for the lightweight core stack; `--with-dev` to include `pytest`.)*
+*(Optional flags: `--core-only` for the lightweight core stack; `--with-dev` to include `pytest`; `--skip-global-skills` to skip installing global `/neurox-*` skills.)*
 
 ### Prerequisites
 
@@ -259,9 +259,9 @@ neurox-mcp --transport streamable-http --host 127.0.0.1 --port 8123 --allow-tunn
 
 ## How to Use Neurox
 
-### One-Command Slash Usage
+### One-Command Slash Usage (Works in Any Project)
 
-Neurox registers **7 native FastMCP `@server.prompt()` commands** (available in any MCP client supporting prompts) plus **7 matching Antigravity workspace workflows** in `.agent/workflows/`:
+Neurox registers **7 native FastMCP `@server.prompt()` commands** (available in any MCP client supporting prompts) plus **8 Antigravity workflow definitions** in `.agent/workflows/` (including `/neurox-scientia` in the Scientia Edition). Running `install.ps1` / `install.sh` automatically copies them into Antigravity's global skills directory (`~/.gemini/config/skills/<name>/SKILL.md` on macOS/Linux, `%USERPROFILE%\.gemini\config\skills\<name>\SKILL.md` on Windows) so `/neurox-*` autocompletes in **every** workspace, not just the Neurox folder:
 
 | Command | Arguments | Purpose |
 | --- | --- | --- |
@@ -271,6 +271,7 @@ Neurox registers **7 native FastMCP `@server.prompt()` commands** (available in 
 | `/neurox-extra-high` | `problem`, optional `pareto_focus` | Deep Discovery (≥2 branches, Rung ≥2, ≥200 eval Pareto, ≥250 UQ, adversarial corner, ≥2 Pareto pts, ≤1.0% conv.), Lean 4. |
 | `/neurox-max` | `problem`, optional `pareto_focus` | Deep Discovery (≥3 branches, Rung ≥2, 2-seed ≥500 eval Pareto, ≥500 UQ, adversarial corner, ≥3 Pareto pts, ≤0.5% conv.), strict `NeuroxMetrics` Lean 4. |
 | `/neurox-ultra` | `problem`, optional `pareto_focus` | Deep Discovery (≥4 branches, Rung 3 ≤0.1% closure, 3-seed ≥2000 eval Pareto, ≥2500 UQ, adversarial corner, ≥4 Pareto pts, ≤0.5% conv.), Colab T4 handoff, strict `NeuroxMetrics` Lean 4. |
+| `/neurox-scientia` | `problem`, optional `pareto_focus` | **Scientia Edition:** All `Ultra` gates + `declare_novelty_gap` + `discover_law` (Buckingham-Pi STLSQ + GP), `discover_pde` (Weak-Form SINDy-PDE), `design_experiment`, `test_conjecture`, and **Scientia Discovery Ledger**. |
 | `/neurox-compare` | `session_id_a`, `session_id_b` | Side-by-side benchmark audit (metrics, Lean, optimizer, UQ, fidelity, conservation) and HTML Benchmark Card export. |
 
 ### Effort Presets Table
@@ -285,6 +286,7 @@ Values taken directly from `src/neurox_mcp/effort_presets.py`:
 | `Extra High` | 15 | 180 | 15 | Yes / No | 3 | 2 | 2 | 200 | 1 | 250 | Yes | 2 | 1.0% | No |
 | `Max` | 30 | 240 | 25 | Yes / Yes | 5 | 3 | 2 | 500 | 2 | 500 | Yes | 3 | 0.5% | No |
 | `Ultra` | 100 | 300 | 30 | Yes / Yes | Unrestricted | 4 | 3 | 2000 | 3 | 2500 | Yes | 4 | 0.5% | Yes |
+| `Scientia` | 100 | 300 | 30 | Yes / Yes | Unrestricted | 4 | 3 | 2000 | 3 | 2500 | Yes | 4 | 0.5% | Yes *(+ Novelty Gap & Discovery)* |
 
 ### MCP Tools Reference (10 Registered Tools)
 
@@ -326,8 +328,8 @@ Values taken directly from `src/neurox_mcp/effort_presets.py`:
 ## Repository Layout
 
 ```text
-.agent/workflows/              # Antigravity slash workflow definitions (7 files)
-install.ps1 / install.sh       # One-command Windows / Linux & macOS installers
+.agent/workflows/              # Antigravity slash workflow definitions (8 files incl. neurox-scientia.md)
+install.ps1 / install.sh       # One-command Windows / Linux & macOS installers (+ global Antigravity skills)
 src/neurox_mcp/
 ├── __init__.py                # __version__ = "1.0.0"
 ├── server.py                  # FastMCP v1 server, CLI flags, 10 tools, 7 prompts
@@ -339,7 +341,7 @@ src/neurox_mcp/
 ├── connectors/                # openalex.py, arxiv_client.py, pubchem.py, materials.py, nist_constants.py
 ├── grounding/standards_db.py  # 10 alloys (T-indexed) + 6 semiconductors (v1.0.0)
 ├── reporting/                 # dossier_export.py, compare_export.py
-└── verifiers/                 # neurox_check.py, lean_metrics.py, python_sandbox.py, visual_export.py, lean_verifier.py
+└── verifiers/                 # neurox_check.py, scientia.py, lean_metrics.py, python_sandbox.py, visual_export.py, lean_verifier.py
 lean_workspace/                # Pinned leanprover/lean4:v4.37.1 workspace (lakefile.lean, lake-manifest.json, lean-toolchain)
 tests/                         # Offline deterministic suites + @pytest.mark.live connector tests
 ```
