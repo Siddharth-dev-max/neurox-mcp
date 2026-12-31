@@ -37,6 +37,9 @@ science = [
     "biopython>=1.84",
     "astropy>=6.0",
 ]
+battery = [
+    "pybamm>=24.1",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",

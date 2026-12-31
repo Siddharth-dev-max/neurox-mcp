@@ -589,6 +589,7 @@ def _detect_active_solvers(py_result: dict[str, Any]) -> list[str]:
             ("cvxpy", "cvxpy"),
             ("Bio", "biopython"),
             ("astropy", "astropy"),
+            ("pybamm", "pybamm"),
         ):
             try:
                 if importlib.util.find_spec(mod) is not None:

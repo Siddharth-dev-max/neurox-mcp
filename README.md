@@ -45,6 +45,7 @@ Every invalid or gated transition — out-of-order tool calls, stale revisions, 
   - Core scientific stack always included: **`Pint`**, **`SymPy`**, **`SciPy`**, **`NumPy`**, **`Matplotlib`**.
   - Blocks unsafe/network imports (`os`, `subprocess`, `socket`, `httpx`, `requests`, `urllib`, `pickle`, `ctypes`, `importlib`, etc.) and calls (`__import__`, `eval`, `exec`). Every script runs in an isolated temporary directory with `stdin=subprocess.DEVNULL` and must call `neurox_check.emit_result(...)`.
   - Optional `[science]` extras (all prebuilt wheels, gracefully optional at runtime with clean warnings if absent): **`CoolProp`**, **`cantera`**, **`rdkit`**, **`PySpice`** (plus built-in pure-NumPy MNA circuit solver), **`control`** (`python-control` with SciPy Bode fallback), **`scikit-fem`**, **`networkx`**, **`z3-solver`**, **`cvxpy`**, **`biopython`** (with pure-Python sequence fallback), and **`astropy`**.
+  - Optional `[battery]` extra: **`pybamm>=24.1`** (`check_pybamm_available()` and `run_pybamm_sanity("SPM"|"SPMe"|"DFN", options=..., parameter_set=...)` with explicit SEI/lithium-plating options and session-ledger metadata).
 - **Rigorous Quantitative & Robustness Gates**
   - **Server-side target enforcement:** cross-checks emitted metrics against `session.quantitative_targets` (`{"min": x, "max": y}` dicts and `_min` / `_max` numeric keys) and overrides spoofed `ASSERT_PASS` results with `SERVER_TARGET_VIOLATION`.
   - **Physics sanity checks:** `check_dimensional_consistency()`, `check_conservation()` (`CONSERVATION_VIOLATION`), and `check_monotonicity()` (`MONOTONICITY_VIOLATION`).
@@ -108,6 +109,9 @@ uv sync --extra dev
 # Full multi-domain stack (adds CoolProp, cantera, rdkit, PySpice, control,
 # scikit-fem, networkx, z3-solver, cvxpy, biopython, astropy)
 uv sync --extra science --extra dev
+
+# Optional PyBaMM electrochemical / battery modeling stack
+uv sync --extra science --extra battery --extra dev
 ```
 
 *(Note: `uv` installs prebuilt binary wheels by default when available; pass `--only-binary=:all:` to `uv pip install` if you want to strictly forbid source builds.)*

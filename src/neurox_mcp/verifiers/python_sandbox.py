@@ -81,8 +81,22 @@ _RESERVED_MODULE_NAMES: frozenset[str] = frozenset(
         "cvxpy",
         "bio",
         "astropy",
+        "pybamm",
+        "pybammsolvers",
+        "casadi",
     }
 ) | frozenset(getattr(sys, "stdlib_module_names", ()))
+
+# Explicitly permitted optional scientific solver packages (read-only math/physics;
+# none weaken BLOCKED_MODULES or BLOCKED_CALLS).
+ALLOWED_SOLVER_MODULES: frozenset[str] = frozenset(
+    {
+        "pybamm",
+        "pybammsolvers",
+        "casadi",
+        "anytree",
+    }
+)
 
 
 def session_lib_dir(session_id: str, artifacts_dir: Path | str | None = None) -> Path:

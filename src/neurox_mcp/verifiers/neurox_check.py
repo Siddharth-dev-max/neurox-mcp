@@ -1143,6 +1143,7 @@ def available_solvers() -> dict[str, bool]:
         "cvxpy",
         "Bio",
         "astropy",
+        "pybamm",
     )
     status: dict[str, bool] = {}
     for mod in modules:
@@ -1151,6 +1152,150 @@ def available_solvers() -> dict[str, bool]:
         except Exception:
             status[mod] = False
     return status
+
+
+def check_pybamm_available() -> dict[str, Any]:
+    """Check whether optional PyBaMM electrochemical solver is installed and record metadata."""
+    try:
+        import pybamm
+    except ImportError:
+        msg = "pybamm is not installed; install with `pip install -e \".[battery]\"`."
+        rec: dict[str, Any] = {
+            "solver": "pybamm",
+            "name": "availability",
+            "available": False,
+            "version": None,
+            "passed": None,
+            "warning": msg,
+        }
+        _domain_checks.append(rec)
+        print(f"[WARN] {msg}")
+        return rec
+
+    ver = str(getattr(pybamm, "__version__", "unknown"))
+    rec = {
+        "solver": "pybamm",
+        "name": "availability",
+        "available": True,
+        "version": ver,
+        "passed": True,
+    }
+    _domain_checks.append(rec)
+    print(f"[PASS] PyBaMM available (version={ver})")
+    return rec
+
+
+def run_pybamm_sanity(
+    model_name: str = "SPM",
+    *,
+    t_eval: list[float] | tuple[float, ...] | None = None,
+    options: dict[str, Any] | None = None,
+    parameter_set: str | None = None,
+    c_rate: float | None = None,
+) -> dict[str, Any]:
+    """Run an optional PyBaMM SPM/SPMe/DFN electrochemical sanity solve and log metadata."""
+    clean_model = str(model_name or "SPM").strip()
+    model_key = clean_model.lower()
+    if model_key not in {"spm", "spme", "dfn"}:
+        msg = f"PYBAMM_FAILURE: unsupported model_name={model_name!r}; expected SPM, SPMe, or DFN."
+        rec: dict[str, Any] = {
+            "solver": "pybamm",
+            "name": f"pybamm:{clean_model}",
+            "available": available_solvers().get("pybamm", False),
+            "passed": False,
+            "error": msg,
+        }
+        _domain_checks.append(rec)
+        _failures.append(msg)
+        print(f"[FAIL] {msg}")
+        return rec
+
+    try:
+        import numpy as np
+        import pybamm
+    except ImportError:
+        msg = "pybamm is not installed; skipping electrochemical solve (`pip install -e \".[battery]\"`)."
+        rec = {
+            "solver": "pybamm",
+            "name": f"pybamm:{clean_model}",
+            "available": False,
+            "version": None,
+            "passed": None,
+            "warning": msg,
+        }
+        _domain_checks.append(rec)
+        print(f"[WARN] {msg}")
+        return rec
+
+    model_cls_map = {
+        "spm": pybamm.lithium_ion.SPM,
+        "spme": pybamm.lithium_ion.SPMe,
+        "dfn": pybamm.lithium_ion.DFN,
+    }
+    canon_name = {"spm": "SPM", "spme": "SPMe", "dfn": "DFN"}[model_key]
+    ver = str(getattr(pybamm, "__version__", "unknown"))
+    eval_window = [float(x) for x in t_eval] if t_eval is not None else [0.0, 60.0]
+    opts = dict(options) if options is not None else {}
+
+    try:
+        model = model_cls_map[model_key](options=opts) if opts else model_cls_map[model_key]()
+        sim_kwargs: dict[str, Any] = {}
+        if parameter_set:
+            sim_kwargs["parameter_values"] = pybamm.ParameterValues(str(parameter_set))
+        if c_rate is not None:
+            sim_kwargs["C_rate"] = float(c_rate)
+        sim = pybamm.Simulation(model, **sim_kwargs)
+        sol = sim.solve(eval_window)
+        voltage = np.asarray(sol["Voltage [V]"].data, dtype=float)
+        if voltage.size == 0 or not bool(np.all(np.isfinite(voltage))):
+            raise ValueError("Voltage curve is empty or contains non-finite values.")
+        cap_val: float | None = None
+        try:
+            cap = np.asarray(sol["Discharge capacity [A.h]"].data, dtype=float)
+            if cap.size > 0 and bool(np.all(np.isfinite(cap))):
+                cap_val = float(np.max(cap))
+        except Exception:
+            cap_val = None
+
+        rec = {
+            "solver": "pybamm",
+            "name": f"pybamm:{canon_name}",
+            "available": True,
+            "version": ver,
+            "model": canon_name,
+            "options": _sanitize_for_json(opts),
+            "parameter_set": str(parameter_set) if parameter_set else "default",
+            "c_rate": float(c_rate) if c_rate is not None else None,
+            "t_eval": eval_window,
+            "v_min": float(np.min(voltage)),
+            "v_max": float(np.max(voltage)),
+            "capacity_ah": cap_val,
+            "n_points": int(voltage.size),
+            "passed": True,
+        }
+        _domain_checks.append(rec)
+        print(
+            f"[PASS] PyBaMM {canon_name} (v{ver}): "
+            f"V=[{rec['v_min']:.4f}, {rec['v_max']:.4f}] V, n={rec['n_points']}"
+        )
+        return rec
+    except Exception as exc:
+        msg = f"PYBAMM_FAILURE ({canon_name}): {exc}"
+        rec = {
+            "solver": "pybamm",
+            "name": f"pybamm:{canon_name}",
+            "available": True,
+            "version": ver,
+            "model": canon_name,
+            "options": _sanitize_for_json(opts),
+            "parameter_set": str(parameter_set) if parameter_set else "default",
+            "passed": False,
+            "error": msg,
+        }
+        _domain_checks.append(rec)
+        _failures.append(msg)
+        print(f"[FAIL] {msg}")
+        return rec
 
 
 def cantera_equilibrium(

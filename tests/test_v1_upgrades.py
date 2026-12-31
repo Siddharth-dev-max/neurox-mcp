@@ -681,3 +681,76 @@ async def test_slash_prompts_and_workspace_workflows(tmp_path: Path) -> None:
         content = wf_path.read_text(encoding="utf-8")
         assert content.startswith("---\n") and "description:" in content
 
+
+def test_pybamm_sandbox_ast_solve_and_fallback(tmp_path: Path) -> None:
+    import builtins
+    from unittest.mock import patch
+    from neurox_mcp.verifiers.python_sandbox import _validate_ast_security, validate_module_name
+
+    # AST security: pybamm passes cleanly while network/OS blocks stay intact
+    violations, syntax_err = _validate_ast_security(
+        "import pybamm\nfrom pybamm import lithium_ion\nsim = pybamm.Simulation(lithium_ion.SPM())\n"
+    )
+    assert syntax_err is None
+    assert violations == []
+    bad_viols, _ = _validate_ast_security("import pybamm\nimport subprocess\n")
+    assert any("subprocess" in v for v in bad_viols)
+    assert validate_module_name("pybamm") is not None
+
+    # Sandbox execution: SPM + explicit SEI/lithium-plating options with OKane2022
+    code = """
+import neurox_check
+
+solvers = neurox_check.available_solvers()
+assert "pybamm" in solvers
+avail = neurox_check.check_pybamm_available()
+assert avail["available"] is True
+run = neurox_check.run_pybamm_sanity(
+    "SPM",
+    t_eval=[0, 60],
+    options={"SEI": "ec reaction limited", "lithium plating": "reversible"},
+    parameter_set="OKane2022",
+)
+assert run["passed"] is True
+assert run["v_min"] > 0.0 and run["v_max"] >= run["v_min"]
+assert run["capacity_ah"] is not None and run["capacity_ah"] > 0.0
+neurox_check.emit_result(
+    True,
+    metrics={
+        "pybamm_v_min": run["v_min"],
+        "pybamm_v_max": run["v_max"],
+        "pybamm_cap_ah": run["capacity_ah"],
+        "pybamm_pts": run["n_points"],
+    },
+)
+"""
+    sb = run_python_verifier(
+        code,
+        session_id="nx_pybamm",
+        hypothesis_rev="rev_1",
+        artifacts_dir=tmp_path,
+        timeout_sec=90,
+    )
+    assert sb.status == VerifierStatus.PASS, sb.failures or sb.stderr
+    assert sb.metrics["pybamm_pts"] > 0
+    assert any(
+        isinstance(dc, dict) and dc.get("solver") == "pybamm" and dc.get("model") == "SPM" and dc.get("passed") is True
+        for dc in sb.domain_checks
+    )
+
+    # Graceful fallback when pybamm is unavailable
+    neurox_check.reset_checks()
+    real_import = builtins.__import__
+
+    def _block_pybamm(name, *args, **kwargs):
+        if name == "pybamm" or name.startswith("pybamm."):
+            raise ImportError("mocked missing pybamm")
+        return real_import(name, *args, **kwargs)
+
+    with patch.object(builtins, "__import__", side_effect=_block_pybamm):
+        av_missing = neurox_check.check_pybamm_available()
+        run_missing = neurox_check.run_pybamm_sanity("DFN")
+    assert av_missing["available"] is False and av_missing["passed"] is None
+    assert run_missing["available"] is False and run_missing["passed"] is None
+    assert "warning" in run_missing
+
