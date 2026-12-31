@@ -2178,3 +2178,5 @@ discover_pde = _scientia_mod.discover_pde
 declare_novelty_gap = _scientia_mod.declare_novelty_gap
 design_experiment = _scientia_mod.design_experiment
 test_conjecture = _scientia_mod.test_conjecture
+run_adversarial_board = _scientia_mod.run_adversarial_board
+verify_regression_lock = _scientia_mod.verify_regression_lock

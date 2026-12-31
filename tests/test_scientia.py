@@ -502,3 +502,257 @@ def test_discover_pde_2d_diffusion_and_dossier_ledger(tmp_path: Path) -> None:
         assert "gp" in d_html
         assert "weak" in d_html
         assert "2D" in d_html
+
+
+def test_adversarial_board_caps_evidence_and_veto() -> None:
+    neurox_check.reset_checks()
+
+    def _mk(role: str, verdict: str = "PASS", test: str = "mc_corner_p99", margin: float = 12.5) -> dict[str, Any]:
+        return {
+            "role": role,
+            "kill_hypothesis": f"{role} tries to break the candidate design.",
+            "executable_test": test,
+            "margin": margin,
+            "verdict": verdict,
+        }
+
+    # 0 members rejected
+    with pytest.raises(ValueError, match="at least 1"):
+        neurox_check.run_adversarial_board("battery_pack", [], {"mass_kg": 40.0})
+
+    # 6 members rejected (max 5)
+    with pytest.raises(ValueError, match="at most 5"):
+        neurox_check.run_adversarial_board(
+            "battery_pack",
+            [_mk(f"Specialist {i}") for i in range(6)],
+            {"mass_kg": 40.0},
+        )
+
+    # Duplicate / overlapping roles rejected (case, punctuation, and word order)
+    with pytest.raises(ValueError, match="Duplicate"):
+        neurox_check.run_adversarial_board(
+            "battery_pack",
+            [_mk("Thermal Engineer"), _mk("Engineer, thermal!")],
+            {"mass_kg": 40.0},
+        )
+
+    # Executable evidence enforced: prose-only / missing test or non-finite margin rejected on PASS
+    for bad_test in ("", "N/A", "looks good", "manual"):
+        with pytest.raises(ValueError, match="executable_test"):
+            neurox_check.run_adversarial_board(
+                "battery_pack",
+                [_mk("Electrochemist", test=bad_test)],
+                {"mass_kg": 40.0},
+            )
+    for bad_margin in (None, float("nan"), float("inf"), True, "high"):
+        with pytest.raises(ValueError, match="margin"):
+            neurox_check.run_adversarial_board(
+                "battery_pack",
+                [_mk("Electrochemist", margin=bad_margin)],  # type: ignore[arg-type]
+                {"mass_kg": 40.0},
+            )
+
+    # 1..5 valid members accepted; single VETO blocks consensus even when neurox_verified=True
+    veto_res = neurox_check.run_adversarial_board(
+        "solid_state_battery",
+        [
+            _mk("Electrochemist", "PASS", "dendrite_flux_corner", 1.8),
+            _mk("Thermal Engineer", "PASS", "adiabatic_runaway_sim", 24.0),
+            _mk("Manufacturing Auditor", "VETO", "yield_stackup_mc", -4.2),
+        ],
+        candidate_metrics={"energy_wh_kg": 380.0, "cost_usd_kwh": 145.0},
+        baseline_metrics={"energy_wh_kg": 320.0, "cost_usd_kwh": 120.0},
+        neurox_verified=True,
+    )
+    assert veto_res["event_type"] == "SCIENTIA_ADVERSARIAL_BOARD"
+    assert veto_res["board_passed"] is False
+    assert veto_res["consensus_passed"] is False
+    assert veto_res["status"] == "BOARD_VETO"
+    assert veto_res["veto_roles"] == ["Manufacturing Auditor"]
+    assert veto_res["deltas_vs_baseline"]["energy_wh_kg"] == pytest.approx(60.0)
+    assert any("ADVERSARIAL_BOARD_VETO" in f for f in neurox_check._failures)
+
+    # 5/5 PASS + neurox_verified=False still blocks consensus
+    neurox_check.reset_checks()
+    five_roles = [
+        "Electrochemist",
+        "Thermal Engineer",
+        "Structural Analyst",
+        "Manufacturing Auditor",
+        "Formal Verifier",
+    ]
+    nx_fail = neurox_check.run_adversarial_board(
+        "solid_state_battery",
+        [_mk(r, "PASS", f"stress_{i}", float(i + 1)) for i, r in enumerate(five_roles)],
+        candidate_metrics={"energy_wh_kg": 380.0},
+        neurox_verified=False,
+    )
+    assert nx_fail["board_passed"] is True
+    assert nx_fail["consensus_passed"] is False
+    assert nx_fail["status"] == "NEUROX_FAILED"
+
+    # Full 5/5 PASS + neurox_verified=True -> CONSENSUS_PASS
+    neurox_check.reset_checks()
+    full_pass = neurox_check.run_adversarial_board(
+        "solid_state_battery",
+        [_mk(r, "PASS", f"stress_{i}", float(i + 5)) for i, r in enumerate(five_roles)],
+        candidate_metrics={"energy_wh_kg": 390.0},
+        baseline_metrics={"energy_wh_kg": 320.0},
+        neurox_verified=True,
+    )
+    assert full_pass["status"] == "CONSENSUS_PASS"
+    assert full_pass["consensus_passed"] is True
+    assert full_pass["member_count"] == 5
+    assert full_pass["pass_count"] == 5
+    assert neurox_check._failures == []
+
+
+def test_regression_lock_and_dossier_rendering(tmp_path: Path) -> None:
+    neurox_check.reset_checks()
+
+    locked = [
+        {"name": "thermal_margin_C", "metric": "thermal_margin_C", "direction": "ge", "min_value": 10.0},
+        {"name": "mass_kg", "metric": "mass_kg", "direction": "le"},
+        {"name": "z3_safe", "metric": "z3_safe", "direction": "bool_true"},
+        {"name": "lean_proved", "metric": "lean_proved", "direction": "bool_true"},
+        {"name": "board_min_margin", "metric": "board_min_margin", "direction": "ge"},
+    ]
+    baseline = {
+        "thermal_margin_C": 15.0,
+        "mass_kg": 42.0,
+        "z3_safe": True,
+        "lean_proved": True,
+        "board_min_margin": 3.5,
+        "cost_usd": 1200.0,
+    }
+    # Valid Pareto improvement: lower mass & cost, equal/higher margins, bool invariants True
+    improved = {
+        "thermal_margin_C": 16.5,
+        "mass_kg": 38.5,
+        "z3_safe": True,
+        "lean_proved": True,
+        "board_min_margin": 4.0,
+        "cost_usd": 1090.0,
+    }
+    acc = neurox_check.verify_regression_lock(
+        locked,
+        baseline,
+        improved,
+        primary_objectives={"mass_kg": "min", "cost_usd": "min"},
+        lock_name="post_pass_refinement_1",
+    )
+    assert acc["event_type"] == "SCIENTIA_REGRESSION_LOCK"
+    assert acc["accepted"] is True
+    assert acc["status"] == "ACCEPTED"
+    assert acc["regressed_invariants"] == []
+    assert set(acc["improved_objectives"]) == {"mass_kg", "cost_usd"}
+
+    # Regressed refinement: better mass, but regressed board_min_margin and lean_proved -> REJECTED
+    regressed = {
+        "thermal_margin_C": 15.0,
+        "mass_kg": 34.0,
+        "z3_safe": True,
+        "lean_proved": False,
+        "board_min_margin": 2.9,
+        "cost_usd": 990.0,
+    }
+    rej = neurox_check.verify_regression_lock(
+        locked,
+        baseline,
+        regressed,
+        primary_objectives={"mass_kg": "min"},
+        lock_name="post_pass_refinement_bad",
+    )
+    assert rej["accepted"] is False
+    assert rej["status"] == "REGRESSION_REJECTED"
+    assert set(rej["regressed_invariants"]) == {"lean_proved", "board_min_margin"}
+
+    # Identical snapshot: no regression, no improvement -> NO_IMPROVEMENT_REJECTED
+    flat = neurox_check.verify_regression_lock(
+        locked,
+        baseline,
+        dict(baseline),
+        primary_objectives={"mass_kg": "min"},
+        lock_name="no_op_refinement",
+    )
+    assert flat["accepted"] is False
+    assert flat["status"] == "NO_IMPROVEMENT_REJECTED"
+
+    # Sandbox end-to-end check (verifies board veto fails closed + pass emits board & lock records)
+    sb_code = """
+import neurox_check
+
+b = neurox_check.run_adversarial_board(
+    "nozzle_cooling",
+    [
+        {
+            "role": "Thermal Engineer",
+            "kill_hypothesis": "Film boiling dryout at peak flux",
+            "executable_test": "chf_axial_sweep_n200",
+            "margin": 18.4,
+            "verdict": "PASS",
+            "unit": "%",
+        },
+        {
+            "role": "Structural Analyst",
+            "kill_hypothesis": "Combined hoop + thermal yield exceeded",
+            "executable_test": "yield_corner_mc_2500",
+            "margin": 1.32,
+            "verdict": "PASS",
+            "unit": "SF",
+        },
+    ],
+    candidate_metrics={"mass_kg": 18.5, "thermal_margin_pct": 18.4},
+    baseline_metrics={"mass_kg": 21.0, "thermal_margin_pct": 15.0},
+    neurox_verified=True,
+)
+lk = neurox_check.verify_regression_lock(
+    [{"name": "thermal_margin_pct", "direction": "ge"}, {"name": "mass_kg", "direction": "le"}],
+    {"mass_kg": 21.0, "thermal_margin_pct": 15.0},
+    {"mass_kg": 18.5, "thermal_margin_pct": 18.4},
+    primary_objectives={"mass_kg": "min"},
+)
+neurox_check.emit_result(True, metrics={"board_pass": b["pass_count"], "lock_ok": 1 if lk["accepted"] else 0})
+"""
+    sb = run_python_verifier(
+        sb_code,
+        session_id="nx_sci_board",
+        hypothesis_rev="rev_1",
+        artifacts_dir=tmp_path,
+        export_colab_script=True,
+    )
+    assert sb.status == VerifierStatus.PASS, sb.failures or sb.stderr
+    assert any(r.get("event_type") == "SCIENTIA_ADVERSARIAL_BOARD" for r in sb.scientia_records)
+    assert any(r.get("event_type") == "SCIENTIA_REGRESSION_LOCK" for r in sb.scientia_records)
+
+    # Dossier HTML rendering includes Adversarial Review Board & Regression-Lock Optimization
+    with NeuroxDB(db_path=tmp_path / "board_d.db", traces_dir=tmp_path / "traces") as db:
+        sm = NeuroxStateMachine(db)
+        sess = sm.init_session("Board Dossier", "propulsion", EffortLevel.SCIENTIA)
+        sess.deep_discovery_state["scientia_records"] = sb.scientia_records
+        db.update_session(sess)
+        d_path = export_html_dossier(
+            db,
+            sess.session_id,
+            summary_markdown="# Scientia Board Report",
+            final_status="UNVERIFIED_GAPS",
+            artifacts=[],
+        )
+        d_html = d_path.read_text(encoding="utf-8")
+        assert "Scientia Discovery Ledger" in d_html
+        assert "Adversarial Review Board &amp; Regression-Lock Optimization" in d_html
+        assert "Thermal Engineer" in d_html
+        assert "chf_axial_sweep_n200" in d_html
+        assert "CONSENSUS_PASS" in d_html
+        assert "ACCEPTED" in d_html
+
+        # Existing non-Scientia dossier remains free of board/ledger section
+        plain = sm.init_session("Plain Dossier", "propulsion", EffortLevel.LOW)
+        p_path = export_html_dossier(
+            db,
+            plain.session_id,
+            summary_markdown="# Plain",
+            final_status="UNVERIFIED_GAPS",
+            artifacts=[],
+        )
+        assert "Adversarial Review Board" not in p_path.read_text(encoding="utf-8")

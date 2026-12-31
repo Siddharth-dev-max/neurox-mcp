@@ -2076,3 +2076,392 @@ def discover_pde(
         f"(holdout_R2={result['holdout_r2']:.5f}, terms={result['complexity']}, BIC={result['bic']:.2f})"
     )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Task-Adapted Adversarial Review Board & Regression-Locked Optimization
+# ---------------------------------------------------------------------------
+
+_MAX_BOARD_MEMBERS = 5
+_INVALID_TEST_PLACEHOLDERS = frozenset(
+    {"", "n/a", "na", "none", "null", "tbd", "todo", "manual", "visual", "looks good", "pass", "ok"}
+)
+
+
+def _normalize_role_key(role: str) -> tuple[str, tuple[str, ...]]:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", str(role or "").lower()).strip()
+    tokens = tuple(sorted(set(cleaned.split())))
+    return cleaned, tokens
+
+
+def run_adversarial_board(
+    task_domain: str,
+    members: list[dict[str, Any]],
+    candidate_metrics: dict[str, Any],
+    baseline_metrics: dict[str, Any] | None = None,
+    *,
+    neurox_verified: bool = True,
+    board_name: str = "adversarial_review_board",
+) -> dict[str, Any]:
+    """Evaluate a task-adapted adversarial review board (1..5 ruthless specialists).
+
+    Enforces strict executable evidence: every ``PASS`` verdict must supply a
+    non-empty ``executable_test`` summary and a finite numeric ``margin``.
+    Any single ``VETO`` blocks consensus and logs a failure via the audit hook.
+    """
+    domain_clean = str(task_domain or "").strip()
+    if not domain_clean:
+        raise ValueError("task_domain must be a non-empty string.")
+    if not isinstance(members, (list, tuple)) or len(members) == 0:
+        raise ValueError("Adversarial review board requires at least 1 member (1 <= len <= 5).")
+    if len(members) > _MAX_BOARD_MEMBERS:
+        raise ValueError(
+            f"Adversarial review board allows at most {_MAX_BOARD_MEMBERS} members "
+            f"(got {len(members)})."
+        )
+
+    seen_roles: set[str] = set()
+    seen_token_sets: set[tuple[str, ...]] = set()
+    normalized_members: list[dict[str, Any]] = []
+    veto_roles: list[str] = []
+
+    for idx, raw in enumerate(members):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Board member #{idx + 1} must be a dict.")
+        role = str(raw.get("role") or "").strip()
+        if not role:
+            raise ValueError(f"Board member #{idx + 1} is missing a non-empty 'role'.")
+        role_key, role_tokens = _normalize_role_key(role)
+        if not role_key or role_key in seen_roles or (role_tokens and role_tokens in seen_token_sets):
+            raise ValueError(
+                f"Duplicate or overlapping board member role detected: {role!r}."
+            )
+        seen_roles.add(role_key)
+        if role_tokens:
+            seen_token_sets.add(role_tokens)
+
+        kill_hyp = str(raw.get("kill_hypothesis") or "").strip()
+        if not kill_hyp:
+            raise ValueError(
+                f"Board member {role!r} must specify a non-empty 'kill_hypothesis'."
+            )
+
+        verdict = str(raw.get("verdict") or "").strip().upper()
+        if verdict not in {"PASS", "VETO"}:
+            raise ValueError(
+                f"Board member {role!r} verdict must be 'PASS' or 'VETO' (got {raw.get('verdict')!r})."
+            )
+
+        exec_test = str(raw.get("executable_test") or "").strip()
+        raw_margin = raw.get("margin")
+        margin_val: float | None = None
+        if raw_margin is not None and not isinstance(raw_margin, bool):
+            try:
+                cand_f = float(raw_margin)
+            except (TypeError, ValueError):
+                cand_f = float("nan")
+            if math.isfinite(cand_f):
+                margin_val = cand_f
+
+        if verdict == "PASS":
+            if not exec_test or exec_test.lower() in _INVALID_TEST_PLACEHOLDERS:
+                raise ValueError(
+                    f"Board member {role!r} cannot return PASS without an executed "
+                    f"'executable_test' (got {exec_test!r})."
+                )
+            if margin_val is None:
+                raise ValueError(
+                    f"Board member {role!r} cannot return PASS without a finite numeric "
+                    f"'margin' (got {raw_margin!r})."
+                )
+        elif not exec_test:
+            raise ValueError(
+                f"Board member {role!r} must document 'executable_test' even for a VETO."
+            )
+
+        entry: dict[str, Any] = {
+            "role": role,
+            "kill_hypothesis": kill_hyp,
+            "executable_test": exec_test,
+            "margin": margin_val,
+            "verdict": verdict,
+        }
+        if raw.get("unit"):
+            entry["unit"] = str(raw["unit"]).strip()
+        if raw.get("target_metric"):
+            entry["target_metric"] = str(raw["target_metric"]).strip()
+        if raw.get("notes"):
+            entry["notes"] = str(raw["notes"]).strip()
+        normalized_members.append(entry)
+        if verdict == "VETO":
+            veto_roles.append(role)
+
+    deltas_vs_baseline: dict[str, float] = {}
+    if isinstance(baseline_metrics, dict) and isinstance(candidate_metrics, dict):
+        for k, cv in candidate_metrics.items():
+            bv = baseline_metrics.get(k)
+            if (
+                isinstance(cv, (int, float))
+                and not isinstance(cv, bool)
+                and isinstance(bv, (int, float))
+                and not isinstance(bv, bool)
+                and math.isfinite(float(cv))
+                and math.isfinite(float(bv))
+            ):
+                deltas_vs_baseline[str(k)] = float(cv) - float(bv)
+
+    board_passed = len(veto_roles) == 0
+    neurox_ok = bool(neurox_verified)
+    consensus_passed = neurox_ok and board_passed
+    status = (
+        "CONSENSUS_PASS"
+        if consensus_passed
+        else ("BOARD_VETO" if not board_passed else "NEUROX_FAILED")
+    )
+
+    result = _to_json_safe(
+        {
+            "event_type": "SCIENTIA_ADVERSARIAL_BOARD",
+            "board_name": str(board_name or "adversarial_review_board").strip(),
+            "task_domain": domain_clean,
+            "status": status,
+            "member_count": len(normalized_members),
+            "pass_count": len(normalized_members) - len(veto_roles),
+            "veto_count": len(veto_roles),
+            "veto_roles": veto_roles,
+            "neurox_verified": neurox_ok,
+            "board_passed": board_passed,
+            "consensus_passed": consensus_passed,
+            "members": normalized_members,
+            "candidate_metrics": candidate_metrics or {},
+            "baseline_metrics": baseline_metrics or {},
+            "deltas_vs_baseline": deltas_vs_baseline,
+        }
+    )
+    _record(result)
+    if not consensus_passed:
+        if not board_passed:
+            _fail(
+                f"ADVERSARIAL_BOARD_VETO ({domain_clean}): "
+                f"{len(veto_roles)}/{len(normalized_members)} member(s) vetoed: "
+                f"{', '.join(veto_roles)}."
+            )
+        else:
+            _fail(
+                f"ADVERSARIAL_BOARD_BLOCKED ({domain_clean}): "
+                "neurox_verified is False; consensus requires Neurox + full board PASS."
+            )
+    print(
+        f"[{'PASS' if consensus_passed else 'FAIL'}] Scientia adversarial board "
+        f"({domain_clean}): {status} ({result['pass_count']}/{result['member_count']} PASS)"
+    )
+    return result
+
+
+def verify_regression_lock(
+    locked_invariants: list[dict[str, Any]] | dict[str, Any],
+    baseline_snapshot: dict[str, Any],
+    optimized_snapshot: dict[str, Any],
+    *,
+    primary_objectives: dict[str, str] | None = None,
+    lock_name: str = "regression_lock",
+    tol: float = 1e-12,
+) -> dict[str, Any]:
+    """Enforce monotonic post-pass optimization against locked invariants.
+
+    Every locked Neurox metric, Z3/Lean invariant, and Adversarial Board
+    worst-case margin from ``baseline_snapshot`` must remain satisfied without
+    regression in ``optimized_snapshot``, while at least one primary objective
+    strictly improves. Returns ``accepted: bool`` plus per-invariant deltas.
+    """
+    if not isinstance(baseline_snapshot, dict) or not isinstance(optimized_snapshot, dict):
+        raise ValueError("baseline_snapshot and optimized_snapshot must be dicts.")
+
+    specs: list[dict[str, Any]] = []
+    if isinstance(locked_invariants, dict):
+        for key, raw_spec in locked_invariants.items():
+            if isinstance(raw_spec, str):
+                specs.append({"name": str(key), "metric": str(key), "direction": raw_spec})
+            elif isinstance(raw_spec, dict):
+                s = dict(raw_spec)
+                s.setdefault("name", str(key))
+                s.setdefault("metric", str(key))
+                specs.append(s)
+            else:
+                raise ValueError(f"Unsupported invariant spec for {key!r}: {raw_spec!r}")
+    elif isinstance(locked_invariants, (list, tuple)):
+        for raw_spec in locked_invariants:
+            if not isinstance(raw_spec, dict):
+                raise ValueError(f"Each locked invariant must be a dict (got {raw_spec!r}).")
+            metric = str(raw_spec.get("metric") or raw_spec.get("name") or "").strip()
+            if not metric:
+                raise ValueError("Each locked invariant must include 'metric' or 'name'.")
+            s = dict(raw_spec)
+            s.setdefault("name", metric)
+            s.setdefault("metric", metric)
+            specs.append(s)
+    else:
+        raise ValueError("locked_invariants must be a list of dicts or a dict.")
+
+    if not specs:
+        raise ValueError("locked_invariants must contain at least one invariant.")
+
+    def _norm_dir(raw_dir: Any, sample_val: Any) -> str:
+        text = str(raw_dir or "").strip().lower()
+        if text in {"ge", ">=", "min", "maximize", "max_better", "higher_is_better"}:
+            return "ge"
+        if text in {"le", "<=", "max", "minimize", "min_better", "lower_is_better"}:
+            return "le"
+        if text in {"bool", "bool_true", "true", "flag"}:
+            return "bool_true"
+        if text in {"eq", "==", "equal"}:
+            return "eq"
+        if isinstance(sample_val, bool):
+            return "bool_true"
+        return "ge"
+
+    inv_results: list[dict[str, Any]] = []
+    regressed: list[str] = []
+    improved_in_invariants: list[str] = []
+
+    for spec in specs:
+        name = str(spec["name"])
+        metric = str(spec["metric"])
+        base_val = baseline_snapshot.get(metric)
+        opt_val = optimized_snapshot.get(metric)
+        direction = _norm_dir(spec.get("direction"), base_val if base_val is not None else opt_val)
+        lock_to_base = bool(spec.get("lock_to_baseline", True))
+        min_bound = spec.get("min_value")
+        max_bound = spec.get("max_value")
+
+        delta: float | None = None
+        pct_change: float | None = None
+        passed = True
+        reasons: list[str] = []
+
+        if metric not in optimized_snapshot:
+            passed = False
+            reasons.append(f"Missing metric '{metric}' in optimized_snapshot.")
+        elif direction == "bool_true":
+            if bool(opt_val) is not True:
+                passed = False
+                reasons.append(f"Boolean invariant '{name}' regressed to {opt_val!r}.")
+        else:
+            try:
+                opt_f = float(opt_val)  # type: ignore[arg-type]
+                if isinstance(opt_val, bool) or not math.isfinite(opt_f):
+                    raise ValueError("non-finite")
+            except (TypeError, ValueError):
+                passed = False
+                reasons.append(f"Non-finite or non-numeric optimized value: {opt_val!r}.")
+                opt_f = None  # type: ignore[assignment]
+
+            base_f: float | None = None
+            if base_val is not None and not isinstance(base_val, bool):
+                try:
+                    cand_b = float(base_val)
+                    if math.isfinite(cand_b):
+                        base_f = cand_b
+                except (TypeError, ValueError):
+                    base_f = None
+
+            if opt_f is not None and base_f is not None:
+                delta = opt_f - base_f
+                if abs(base_f) > 1e-12:
+                    pct_change = (delta / abs(base_f)) * 100.0
+
+            if opt_f is not None:
+                if direction == "ge":
+                    if lock_to_base and base_f is not None and opt_f < base_f - tol:
+                        passed = False
+                        reasons.append(f"Regressed below baseline ({opt_f:.6g} < {base_f:.6g}).")
+                    if min_bound is not None and opt_f < float(min_bound) - tol:
+                        passed = False
+                        reasons.append(f"Below min_value ({opt_f:.6g} < {float(min_bound):.6g}).")
+                    if base_f is not None and opt_f > base_f + tol:
+                        improved_in_invariants.append(metric)
+                elif direction == "le":
+                    if lock_to_base and base_f is not None and opt_f > base_f + tol:
+                        passed = False
+                        reasons.append(f"Regressed above baseline ({opt_f:.6g} > {base_f:.6g}).")
+                    if max_bound is not None and opt_f > float(max_bound) + tol:
+                        passed = False
+                        reasons.append(f"Above max_value ({opt_f:.6g} > {float(max_bound):.6g}).")
+                    if base_f is not None and opt_f < base_f - tol:
+                        improved_in_invariants.append(metric)
+                elif direction == "eq":
+                    if base_f is not None and abs(opt_f - base_f) > tol:
+                        passed = False
+                        reasons.append(f"Changed locked constant ({opt_f:.6g} != {base_f:.6g}).")
+
+        if not passed:
+            regressed.append(name)
+
+        inv_results.append(
+            {
+                "name": name,
+                "metric": metric,
+                "direction": direction,
+                "baseline": base_val,
+                "optimized": opt_val,
+                "delta": delta,
+                "pct_change": round(pct_change, 4) if pct_change is not None else None,
+                "passed": passed,
+                "reason": "; ".join(reasons) if reasons else "ok",
+            }
+        )
+
+    # Check primary objectives improvement.
+    improved_objectives: list[str] = []
+    if primary_objectives:
+        for obj_key, obj_dir in primary_objectives.items():
+            bv = baseline_snapshot.get(obj_key)
+            ov = optimized_snapshot.get(obj_key)
+            if (
+                bv is None
+                or ov is None
+                or isinstance(bv, bool)
+                or isinstance(ov, bool)
+            ):
+                continue
+            try:
+                bf, of = float(bv), float(ov)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(bf) and math.isfinite(of)):
+                continue
+            d_norm = str(obj_dir).strip().lower()
+            if d_norm in {"max", "maximize", "ge", "higher_is_better"} and of > bf + tol:
+                improved_objectives.append(str(obj_key))
+            elif d_norm in {"min", "minimize", "le", "lower_is_better"} and of < bf - tol:
+                improved_objectives.append(str(obj_key))
+    else:
+        improved_objectives = sorted(set(improved_in_invariants))
+
+    accepted = (len(regressed) == 0) and (len(improved_objectives) > 0)
+    status = (
+        "ACCEPTED"
+        if accepted
+        else ("REGRESSION_REJECTED" if regressed else "NO_IMPROVEMENT_REJECTED")
+    )
+
+    result = _to_json_safe(
+        {
+            "event_type": "SCIENTIA_REGRESSION_LOCK",
+            "lock_name": str(lock_name or "regression_lock").strip(),
+            "status": status,
+            "accepted": accepted,
+            "invariant_count": len(inv_results),
+            "regressed_invariants": regressed,
+            "improved_objectives": improved_objectives,
+            "invariants": inv_results,
+            "baseline_snapshot": baseline_snapshot,
+            "optimized_snapshot": optimized_snapshot,
+        }
+    )
+    _record(result)
+    print(
+        f"[{'PASS' if accepted else 'WARN'}] Scientia regression_lock ({result['lock_name']}): "
+        f"{status} (invariants={len(inv_results)}, regressed={len(regressed)}, improved={len(improved_objectives)})"
+    )
+    return result

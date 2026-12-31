@@ -246,6 +246,8 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
     pdes = [r for r in records if r.get("event_type") == "SCIENTIA_DISCOVERED_PDE"]
     conjs = [r for r in records if r.get("event_type") == "SCIENTIA_CONJECTURE"]
     exps = [r for r in records if r.get("event_type") == "SCIENTIA_OPTIMAL_EXPERIMENT"]
+    boards = [r for r in records if r.get("event_type") == "SCIENTIA_ADVERSARIAL_BOARD"]
+    locks = [r for r in records if r.get("event_type") == "SCIENTIA_REGRESSION_LOCK"]
 
     parts: list[str] = []
     if gaps:
@@ -332,6 +334,65 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
                 "<th>Min / Max σ</th><th>EIG</th></tr></thead>"
                 f"<tbody>{''.join(e_rows)}</tbody></table>"
             )
+
+    if boards or locks:
+        b_blocks: list[str] = []
+        for b in boards:
+            st_val = str(b.get("status") or "UNKNOWN")
+            badge_cls = "badge-ok" if b.get("consensus_passed") else "badge-fail"
+            m_rows = []
+            for m in b.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
+                mv = str(m.get("verdict") or "VETO").upper()
+                v_cls = "badge-ok" if mv == "PASS" else "badge-fail"
+                m_unit = f" {m.get('unit')}" if m.get("unit") else ""
+                m_rows.append(
+                    f"<tr><td><strong>{_esc(m.get('role'))}</strong></td>"
+                    f"<td>{_esc(m.get('kill_hypothesis'))}</td>"
+                    f"<td><code>{_esc(m.get('executable_test'))}</code></td>"
+                    f"<td><code>{_fmt_num(m.get('margin'))}{_esc(m_unit)}</code></td>"
+                    f"<td><span class='badge {v_cls}'>{_esc(mv)}</span></td></tr>"
+                )
+            b_blocks.append(
+                f"<p><strong>Task Domain:</strong> <code>{_esc(b.get('task_domain'))}</code> "
+                f"<span class='badge {badge_cls}'>{_esc(st_val)}</span> "
+                f"| <strong>Board:</strong> {int(b.get('pass_count') or 0)}/{int(b.get('member_count') or 0)} PASS "
+                f"| <strong>Neurox Verified:</strong> <code>{_esc(bool(b.get('neurox_verified')))}</code></p>"
+                "<table><thead><tr><th>Specialist Role</th><th>Kill Hypothesis</th>"
+                "<th>Executable Test</th><th>Worst-Case Margin</th><th>Verdict</th></tr></thead>"
+                f"<tbody>{''.join(m_rows)}</tbody></table>"
+            )
+        for lk in locks:
+            lk_st = str(lk.get("status") or "UNKNOWN")
+            lk_cls = "badge-ok" if lk.get("accepted") else "badge-fail"
+            l_rows = []
+            for inv in lk.get("invariants") or []:
+                if not isinstance(inv, dict):
+                    continue
+                i_cls = "badge-ok" if inv.get("passed") else "badge-fail"
+                pct = f"{float(inv['pct_change']):+.2f}%" if isinstance(inv.get("pct_change"), (int, float)) else "—"
+                l_rows.append(
+                    f"<tr><td><code>{_esc(inv.get('name'))}</code></td>"
+                    f"<td><code>{_esc(inv.get('direction'))}</code></td>"
+                    f"<td>{_fmt_num(inv.get('baseline'))}</td>"
+                    f"<td>{_fmt_num(inv.get('optimized'))}</td>"
+                    f"<td>{_fmt_num(inv.get('delta'))} ({_esc(pct)})</td>"
+                    f"<td><span class='badge {i_cls}'>{'PASS' if inv.get('passed') else 'FAIL'}</span></td></tr>"
+                )
+            b_blocks.append(
+                f"<p style='margin-top:14px;'><strong>Regression Lock:</strong> <code>{_esc(lk.get('lock_name'))}</code> "
+                f"<span class='badge {lk_cls}'>{_esc(lk_st)}</span> "
+                f"| <strong>Improved:</strong> <code>{_esc(', '.join(lk.get('improved_objectives') or []) or 'none')}</code> "
+                f"| <strong>Regressed:</strong> <code>{_esc(', '.join(lk.get('regressed_invariants') or []) or 'none')}</code></p>"
+                "<table><thead><tr><th>Locked Invariant</th><th>Dir</th><th>Pre-Opt</th>"
+                "<th>Post-Opt</th><th>Delta</th><th>Status</th></tr></thead>"
+                f"<tbody>{''.join(l_rows)}</tbody></table>"
+            )
+        parts.append(
+            "<h3>Adversarial Review Board &amp; Regression-Lock Optimization</h3>"
+            + "".join(b_blocks)
+        )
 
     return (
         "<h2>Scientia Discovery Ledger</h2>"
