@@ -1,5 +1,5 @@
 ---
-description: Run a Neurox Scientia v2.0 de novo discovery session (two-phase Wild-Idea Sandbox, de novo materials/molecules, 2D SIMP topology, OOD law/PDE discovery, prior-art Tier 0/1/2 novelty audit, max-5 Adversarial Review Board, and Regression-Locked Optimization).
+description: Run a Neurox Scientia de novo discovery session (two-phase Wild-Idea Sandbox, de novo materials/molecules, 2D SIMP topology, OOD law/PDE discovery, prior-art Tier 0/1/2 novelty audit, max-5 Adversarial Review Board, and Regression-Locked Optimization).
 ---
 
 1. Call `neurox_init_session` with `effort_level="Scientia"`, `two_phase_discovery=True`, `target_novelty_tier=2`, explicit `quantitative_targets`, `physical_constraints`, and `pareto_objective` (`require_offdesign_min >= 2`; inherits all Ultra floors).

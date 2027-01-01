@@ -1,4 +1,4 @@
-"""Automated prior-art search and strict Tier 0/1/2 novelty audit for Neurox Scientia v2.0."""
+"""Automated prior-art search and strict Tier 0/1/2 novelty audit for Neurox Scientia."""
 
 from __future__ import annotations
 

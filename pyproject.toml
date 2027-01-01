@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "neurox-mcp"
-version = "2.0.0"
+version = "1.0.0"
 description = "Model-agnostic, server-enforced neuro-symbolic scientific discovery & engineering MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -40,7 +40,7 @@ science = [
 battery = [
     "pybamm>=24.1",
 ]
-scientia-v2 = [
+scientia = [
     "pymatgen",
     "ase",
     "rdkit",

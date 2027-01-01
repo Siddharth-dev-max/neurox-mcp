@@ -2328,7 +2328,7 @@ verify_regression_lock = _scientia_mod.verify_regression_lock
 discover_law_v2 = _scientia_mod.discover_law_v2
 discover_pde_v2 = _scientia_mod.discover_pde_v2
 
-# Additive Neurox Scientia v2.0 engines (standalone sibling or package import).
+# Additive Neurox Scientia de novo engines (standalone sibling or package import).
 try:
     import materials_discovery as _mat_disc_mod  # type: ignore[import-not-found]
 except ImportError:

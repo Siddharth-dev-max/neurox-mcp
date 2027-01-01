@@ -2468,7 +2468,7 @@ def verify_regression_lock(
 
 
 # ---------------------------------------------------------------------------
-# Scientia v2.0: Out-of-Domain Generalization Law & PDE Discovery
+# Scientia: Out-of-Domain Generalization Law & PDE Discovery
 # ---------------------------------------------------------------------------
 
 

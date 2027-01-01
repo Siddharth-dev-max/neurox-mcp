@@ -723,51 +723,6 @@ def create_server(
                 return exc.error.model_dump(mode="json")
         return res
 
-    @server.tool(
-        name="neurox_novelty_audit",
-        description=(
-            "Audit a proposed crystal formula, SMILES string, 2D topology signature, "
-            "or governing physical law against OpenAlex, arXiv, Materials Project, and "
-            "PubChem to assign a strict Novelty Tier (Tier 0 param opt, Tier 1 novel "
-            "combination, Tier 2 uncharacterized de novo discovery). Supports deterministic "
-            "offline_mock_hits for offline tests."
-        ),
-    )
-    async def neurox_novelty_audit(
-        session_id: str | None = None,
-        formula: str | None = None,
-        smiles: str | None = None,
-        topology_signature: str | None = None,
-        law_expression: str | None = None,
-        queries: list[str] | None = None,
-        e_hull_ev_atom: float | None = None,
-        novelty_mechanism: str | None = None,
-        offline_mock_hits: dict[str, list[dict[str, Any]]] | None = None,
-    ) -> dict[str, Any]:
-        """Run prior-art novelty check and optionally attach the tier result to a session."""
-        db_inst, sm = _get_runtime()
-        res = await _run_novelty_audit(
-            formula=formula,
-            smiles=smiles,
-            topology_signature=topology_signature,
-            law_expression=law_expression,
-            queries=queries,
-            e_hull_ev_atom=e_hull_ev_atom,
-            novelty_mechanism=novelty_mechanism,
-            offline_mock_hits=offline_mock_hits,
-            db=db_inst if offline_mock_hits is None else None,
-            transport=transport,
-            email=_clean_env("NEUROX_OPENALEX_EMAIL"),
-            mp_api_key=_clean_env("MP_API_KEY"),
-        )
-        if session_id:
-            try:
-                res["session_attachment"] = sm.record_novelty_audit(session_id, res)
-                res["session_id"] = session_id
-            except StateTransitionError as exc:
-                return exc.error.model_dump(mode="json")
-        return res
-
     def _build_effort_prompt(
         effort_level: EffortLevel,
         problem: str,

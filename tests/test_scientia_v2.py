@@ -1,4 +1,4 @@
-"""Offline unit & integration tests for Neurox Scientia v2.0 de novo discovery engines."""
+"""Offline unit & integration tests for Neurox Scientia de novo discovery engines."""
 
 from __future__ import annotations
 

@@ -1640,7 +1640,7 @@ class NeuroxStateMachine:
                         effective_result.error_code = dd_gate_code
             session.deep_discovery_state = dd
 
-        # Scientia v2.0: Two-Phase Wild-Idea Sandbox & Negative Result Ledger
+        # Scientia: Two-Phase Wild-Idea Sandbox & Negative Result Ledger
         tp_state = dict(session.deep_discovery_state or {})
         tp_active = bool(tp_state.get("two_phase_discovery"))
         b_nov_map = dict(tp_state.get("branch_novelty_map") or {})

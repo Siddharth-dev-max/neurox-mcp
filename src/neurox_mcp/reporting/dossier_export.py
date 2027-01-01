@@ -958,7 +958,7 @@ def export_html_dossier(
   <h2>Grounded Bibliography</h2>
   <div class="card">{bib_html}</div>
 
-  <footer>Generated offline by Neurox MCP v2.0.0 — zero external CDNs, fully portable single-file dossier.</footer>
+  <footer>Generated offline by Neurox MCP v1.0.0 — zero external CDNs, fully portable single-file dossier.</footer>
 </div>
 </body>
 </html>

@@ -1,4 +1,4 @@
-"""Standalone de novo materials and molecule discovery helpers for Neurox Scientia v2.0.
+"""Standalone de novo materials and molecule discovery helpers for Neurox Scientia.
 
 Zero ``neurox_mcp`` imports are allowed in this module so it executes cleanly
 inside isolated sandbox directories and self-contained Colab scripts.
