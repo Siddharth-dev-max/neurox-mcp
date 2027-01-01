@@ -231,14 +231,16 @@ def _render_pareto_scatter_svg(
 
 
 def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None) -> str:
-    dd = (session.deep_discovery_state or {}) if getattr(session, "deep_discovery", False) else {}
+    dd = session.deep_discovery_state or {}
     records: list[dict[str, Any]] = [
         r for r in (dd.get("scientia_records") or []) if isinstance(r, dict)
     ]
     for r in ((py_res or {}).get("scientia_records") or []):
         if isinstance(r, dict) and r not in records:
             records.append(r)
-    if not records:
+    neg_results = [r for r in (dd.get("negative_results") or []) if isinstance(r, dict)]
+    nov_audits = [r for r in (dd.get("novelty_audit_records") or []) if isinstance(r, dict)]
+    if not records and not neg_results and not nov_audits:
         return ""
 
     gaps = [r for r in records if r.get("event_type") == "SCIENTIA_NOVELTY_GAP"]
@@ -334,7 +336,6 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
                 "<th>Min / Max σ</th><th>EIG</th></tr></thead>"
                 f"<tbody>{''.join(e_rows)}</tbody></table>"
             )
-
     if boards or locks:
         b_blocks: list[str] = []
         for b in boards:
@@ -392,6 +393,35 @@ def _render_scientia_section(session: Any, py_res: dict[str, Any] | None = None)
         parts.append(
             "<h3>Adversarial Review Board &amp; Regression-Lock Optimization</h3>"
             + "".join(b_blocks)
+        )
+    if nov_audits:
+        n_rows = "".join(
+            f"<tr><td><span class='badge badge-info'>Tier {_esc(na.get('novelty_tier'))}</span></td>"
+            f"<td><code>{_esc(na.get('novelty_label'))}</code></td>"
+            f"<td>{_esc(na.get('exact_hits'))} / {_esc(na.get('related_hits'))}</td>"
+            f"<td>{_esc(na.get('rationale'))}</td></tr>"
+            for na in nov_audits
+        )
+        parts.append(
+            "<h3>Novelty Tier &amp; Prior-Art Audit</h3>"
+            "<table><thead><tr><th>Tier</th><th>Label</th><th>Exact / Related</th>"
+            "<th>Rationale</th></tr></thead>"
+            f"<tbody>{n_rows}</tbody></table>"
+        )
+    if neg_results:
+        nr_rows = "".join(
+            f"<tr><td><code>{_esc(nr.get('branch_id'))}</code></td>"
+            f"<td><code>{_esc(nr.get('novelty_mechanism') or '—')}</code></td>"
+            f"<td><code>{_esc(nr.get('phase'))}</code></td>"
+            f"<td><code>{_esc(nr.get('error_code'))}</code></td>"
+            f"<td>{_esc(nr.get('reason'))}</td></tr>"
+            for nr in neg_results
+        )
+        parts.append(
+            "<h3>Negative Results Ledger (Refuted Wild Branches)</h3>"
+            "<table><thead><tr><th>Branch</th><th>Novelty Mechanism</th><th>Phase</th>"
+            "<th>Error Code</th><th>Reason</th></tr></thead>"
+            f"<tbody>{nr_rows}</tbody></table>"
         )
 
     return (
@@ -928,7 +958,7 @@ def export_html_dossier(
   <h2>Grounded Bibliography</h2>
   <div class="card">{bib_html}</div>
 
-  <footer>Generated offline by Neurox MCP v1.0.0 — zero external CDNs, fully portable single-file dossier.</footer>
+  <footer>Generated offline by Neurox MCP v2.0.0 — zero external CDNs, fully portable single-file dossier.</footer>
 </div>
 </body>
 </html>

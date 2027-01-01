@@ -971,6 +971,15 @@ class NeuroxDB:
                 payload["summary_markdown"] = summary_markdown
             if extra is not None:
                 payload["finalization"] = extra
+            ds_meta = session.deep_discovery_state or {}
+            if ds_meta.get("negative_results"):
+                payload["negative_results"] = ds_meta["negative_results"]
+            if ds_meta.get("novelty_audit_records"):
+                payload["novelty_audit_records"] = ds_meta["novelty_audit_records"]
+            if ds_meta.get("two_phase_discovery"):
+                payload["discovery_phase"] = ds_meta.get("discovery_phase")
+            if ds_meta.get("achieved_novelty_tier") is not None:
+                payload["achieved_novelty_tier"] = ds_meta.get("achieved_novelty_tier")
 
         self.traces_dir.mkdir(parents=True, exist_ok=True)
         out_path = self.trace_path_for(session_id)

@@ -32,6 +32,7 @@ EXPECTED_TOOLS = {
     "neurox_finalize_report",
     "neurox_lookup_material",
     "neurox_compare_sessions",
+    "neurox_novelty_audit",
 }
 
 _ARXIV_XML_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
@@ -212,7 +213,7 @@ async def test_lists_all_seven_exact_tool_names(tmp_path: Path) -> None:
         tools = await server.list_tools()
         names = {t.name for t in tools}
         assert names == EXPECTED_TOOLS
-        assert len(tools) == 10
+        assert len(tools) == 11
     finally:
         db.close()
 
@@ -800,7 +801,7 @@ async def test_stdio_subprocess_handshake(tmp_path: Path) -> None:
             tools_result = await session.list_tools()
             tool_names = {t.name for t in tools_result.tools}
             assert tool_names == EXPECTED_TOOLS
-            assert len(tools_result.tools) == 10
+            assert len(tools_result.tools) == 11
     assert not (tmp_path / "stdio_sessions.db").exists()
 
 

@@ -302,6 +302,48 @@ class NeuroxStateMachine:
                     )
         return _dedupe_preserve_order(checks)
 
+    def record_novelty_audit(
+        self,
+        session_id: str,
+        audit_record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a neurox_novelty_audit result and track highest achieved novelty tier."""
+        session = self._require_session(session_id)
+        if session.state == SessionState.FINALIZED:
+            _raise_state_error(
+                "SESSION_FINALIZED",
+                f"Session {session_id} is finalized and cannot accept new novelty audits.",
+                session_id=session_id,
+                current_state=session.state,
+                required_next_step="neurox_init_session",
+            )
+        ds = dict(session.deep_discovery_state or {})
+        recs = list(ds.get("novelty_audit_records") or [])
+        recs.append(audit_record)
+        ds["novelty_audit_records"] = recs
+        tier = audit_record.get("novelty_tier")
+        if isinstance(tier, int):
+            prev = ds.get("achieved_novelty_tier")
+            ds["achieved_novelty_tier"] = tier if prev is None else max(int(prev), tier)
+        session.deep_discovery_state = ds
+        self.db.update_session(session)
+        self.db.log_trace_event(
+            session_id,
+            "NOVELTY_AUDIT_RECORDED",
+            from_state=session.state,
+            to_state=session.state,
+            hypothesis_rev=session.current_hypothesis_rev,
+            payload={
+                "novelty_tier": tier,
+                "novelty_label": audit_record.get("novelty_label"),
+                "exact_hits": audit_record.get("exact_hits"),
+            },
+        )
+        return {
+            "total_audits": len(recs),
+            "achieved_novelty_tier": ds.get("achieved_novelty_tier"),
+        }
+
     def save_module(
         self,
         session_id: str,
@@ -400,6 +442,8 @@ class NeuroxStateMachine:
         deep_discovery: bool | None = None,
         *,
         session_id: str | None = None,
+        two_phase_discovery: bool | None = None,
+        target_novelty_tier: int | None = None,
     ) -> SessionRecord:
         goal_clean = goal.strip()
         domain_clean = domain.strip()
@@ -433,6 +477,19 @@ class NeuroxStateMachine:
             or preset.min_pareto_points > 0
         )
         dd_enabled = preset_has_dd if deep_discovery is None else bool(deep_discovery)
+        two_phase_on = bool(two_phase_discovery) if two_phase_discovery is not None else False
+        eff_target_tier = int(target_novelty_tier) if target_novelty_tier is not None else (2 if two_phase_on else 0)
+        dd_state = default_deep_discovery_state() if dd_enabled else {}
+        if two_phase_on or eff_target_tier > 0:
+            dd_state["two_phase_discovery"] = two_phase_on
+            dd_state["discovery_phase"] = "DIVERGENT_EXPLORATION" if two_phase_on else "STANDARD"
+            dd_state["target_novelty_tier"] = eff_target_tier
+            dd_state["achieved_novelty_tier"] = None
+            dd_state["wild_branches"] = {}
+            dd_state["baseline_branches"] = []
+            dd_state["branch_novelty_map"] = {}
+            dd_state["negative_results"] = []
+            dd_state["novelty_audit_records"] = []
         sid = session_id or f"nx_{uuid4().hex[:12]}"
         record = SessionRecord(
             session_id=sid,
@@ -444,7 +501,10 @@ class NeuroxStateMachine:
             physical_constraints=list(physical_constraints or []),
             pareto_objective=dict(pareto_objective) if pareto_objective is not None else None,
             deep_discovery=dd_enabled,
-            deep_discovery_state=default_deep_discovery_state() if dd_enabled else {},
+            deep_discovery_state=dd_state,
+            two_phase_discovery=two_phase_on,
+            discovery_phase="DIVERGENT_EXPLORATION" if two_phase_on else "STANDARD",
+            target_novelty_tier=eff_target_tier,
         )
         created = self.db.create_session(record)
         self.db.log_trace_event(
@@ -594,11 +654,21 @@ class NeuroxStateMachine:
         assumptions: list[str] | None = None,
         governing_equations: list[str] | None = None,
         branch_id: str = "main",
+        novelty_mechanism: str | None = None,
     ) -> HypothesisRecord:
         session = self._require_session(session_id)
         preset = get_effort_preset(session.effort_level)
 
-        if session.state not in _SUBMIT_ALLOWED_STATES:
+        tp_phase_a = (
+            bool((session.deep_discovery_state or {}).get("two_phase_discovery"))
+            and str((session.deep_discovery_state or {}).get("discovery_phase") or "") == "DIVERGENT_EXPLORATION"
+        )
+        allowed_submit = (
+            _SUBMIT_ALLOWED_STATES | {SessionState.VERIFIED_PARTIAL}
+            if tp_phase_a
+            else _SUBMIT_ALLOWED_STATES
+        )
+        if session.state not in allowed_submit:
             if session.state == SessionState.INIT:
                 _raise_state_error(
                     "GROUNDING_REQUIRED",
@@ -692,6 +762,34 @@ class NeuroxStateMachine:
                 },
             )
 
+        valid_novelty_mechs = {
+            "de_novo_material",
+            "blank_slate_topology",
+            "symbolic_law",
+            "cross_domain_physics",
+            "baseline",
+        }
+        norm_nov_mech = str(novelty_mechanism).strip().lower() if novelty_mechanism else None
+        if norm_nov_mech is not None and norm_nov_mech not in valid_novelty_mechs:
+            _raise_state_error(
+                "INVALID_INPUT",
+                (
+                    f"Invalid novelty_mechanism {novelty_mechanism!r}. Expected one of: "
+                    + ", ".join(sorted(valid_novelty_mechs))
+                ),
+                session_id=session_id,
+                current_state=session.state,
+                required_next_step="neurox_submit_hypothesis",
+            )
+        curr_phase = str((session.deep_discovery_state or {}).get("discovery_phase") or "STANDARD")
+        if norm_nov_mech:
+            ds = dict(session.deep_discovery_state or {})
+            bmap = dict(ds.get("branch_novelty_map") or {})
+            bmap[normalized_branch] = norm_nov_mech
+            ds["branch_novelty_map"] = bmap
+            session.deep_discovery_state = ds
+            session = self.db.update_session(session)
+
         rev = f"rev_{session.iteration_count + 1}"
         hypothesis = HypothesisRecord(
             session_id=session_id,
@@ -703,6 +801,8 @@ class NeuroxStateMachine:
             governing_equations=list(governing_equations or []),
             python_status=VerifierStatus.PENDING,
             lean_status=VerifierStatus.PENDING,
+            novelty_mechanism=norm_nov_mech,
+            discovery_phase=curr_phase,
         )
         saved = self.db.save_hypothesis(hypothesis)
 
@@ -1540,6 +1640,74 @@ class NeuroxStateMachine:
                         effective_result.error_code = dd_gate_code
             session.deep_discovery_state = dd
 
+        # Scientia v2.0: Two-Phase Wild-Idea Sandbox & Negative Result Ledger
+        tp_state = dict(session.deep_discovery_state or {})
+        tp_active = bool(tp_state.get("two_phase_discovery"))
+        b_nov_map = dict(tp_state.get("branch_novelty_map") or {})
+        b_nov = b_nov_map.get(current_hyp.branch_id)
+        is_wild = b_nov in {
+            "de_novo_material",
+            "blank_slate_topology",
+            "symbolic_law",
+            "cross_domain_physics",
+        }
+        if effective_result.scientia_records:
+            sci_list = list(tp_state.get("scientia_records") or [])
+            for s_rec in effective_result.scientia_records:
+                if isinstance(s_rec, dict) and s_rec not in sci_list:
+                    sci_list.append(s_rec)
+            tp_state["scientia_records"] = sci_list
+        if eff_status != VerifierStatus.PASS and (is_wild or tp_active):
+            neg_list = list(tp_state.get("negative_results") or [])
+            neg_entry = {
+                "branch_id": current_hyp.branch_id,
+                "rev": hypothesis_rev,
+                "title": current_hyp.title,
+                "novelty_mechanism": b_nov,
+                "phase": str(tp_state.get("discovery_phase") or "STANDARD"),
+                "error_code": effective_result.error_code or eff_status.value,
+                "reason": (effective_result.failures[0] if effective_result.failures else effective_result.error or eff_status.value),
+                "metrics": dict(effective_result.metrics or {}),
+            }
+            if neg_entry not in neg_list:
+                neg_list.append(neg_entry)
+            tp_state["negative_results"] = neg_list
+        if tp_active:
+            wild_map = dict(tp_state.get("wild_branches") or {})
+            base_list = list(tp_state.get("baseline_branches") or [])
+            if is_wild:
+                wild_map[current_hyp.branch_id] = b_nov
+            elif current_hyp.branch_id not in base_list:
+                base_list.append(current_hyp.branch_id)
+            tp_state["wild_branches"] = wild_map
+            tp_state["baseline_branches"] = base_list
+            # Phase A -> Phase B transition once >= 2 wild branches + >= 1 baseline evaluated
+            if (
+                tp_state.get("discovery_phase") == "DIVERGENT_EXPLORATION"
+                and len(wild_map) >= 2
+                and len(base_list) >= 1
+            ):
+                tp_state["discovery_phase"] = "ADVERSARIAL_SURVIVAL"
+                dd_gate_code = None if dd_gate_code == "ADVERSARIAL_CHALLENGE_PENDING" else dd_gate_code
+                self.db.log_trace_event(
+                    session_id,
+                    "DISCOVERY_PHASE_ADVANCED",
+                    from_state=session.state,
+                    to_state=session.state,
+                    hypothesis_rev=hypothesis_rev,
+                    payload={
+                        "from_phase": "DIVERGENT_EXPLORATION",
+                        "to_phase": "ADVERSARIAL_SURVIVAL",
+                        "wild_branches": sorted(wild_map.keys()),
+                        "baseline_branches": base_list,
+                    },
+                )
+            elif tp_state.get("discovery_phase") == "DIVERGENT_EXPLORATION":
+                # Defer adversarial board veto blocking during Phase A divergent exploration
+                if effective_result.error_code and "ADVERSARIAL" in effective_result.error_code:
+                    dd_gate_code = None
+        session.deep_discovery_state = tp_state
+
         self.db.record_verifier_run(
             session_id,
             hypothesis_rev,
@@ -1746,6 +1914,7 @@ class NeuroxStateMachine:
             "total": len(sci_status_recs),
         }
 
+
         return {
             "ok": True,
             "session": session.model_dump(mode="json"),
@@ -1770,6 +1939,14 @@ class NeuroxStateMachine:
                 session.deep_discovery_state if session.deep_discovery else None
             ),
             "scientia_counts": scientia_counts,
+            "discovery_phase": str((session.deep_discovery_state or {}).get("discovery_phase") or "STANDARD"),
+            "two_phase_discovery": bool((session.deep_discovery_state or {}).get("two_phase_discovery")),
+            "target_novelty_tier": int((session.deep_discovery_state or {}).get("target_novelty_tier") or 0),
+            "achieved_novelty_tier": (session.deep_discovery_state or {}).get("achieved_novelty_tier"),
+            "wild_branches": dict((session.deep_discovery_state or {}).get("wild_branches") or {}),
+            "baseline_branches": list((session.deep_discovery_state or {}).get("baseline_branches") or []),
+            "negative_results_count": len((session.deep_discovery_state or {}).get("negative_results") or []),
+            "novelty_audit_count": len((session.deep_discovery_state or {}).get("novelty_audit_records") or []),
             "last_errors": last_errors,
             "can_finalize": self._can_finalize(session, preset, current_hyp),
             "next_recommended_tool": self._next_recommended_tool(
@@ -1968,6 +2145,20 @@ class NeuroxStateMachine:
                 "trace_path": str(trace_path),
             },
         )
+        honesty_flags: list[str] = []
+        ds_final = session.deep_discovery_state or {}
+        tgt_tier = int(ds_final.get("target_novelty_tier") or 0)
+        ach_tier = ds_final.get("achieved_novelty_tier")
+        if tgt_tier >= 2 and (ach_tier is None or int(ach_tier) < 2):
+            honesty_flags.append(
+                f"NOVELTY_TIER_SHORTFALL: session targeted Tier {tgt_tier} de novo discovery "
+                f"but achieved Tier {ach_tier if ach_tier is not None else 'unassessed'}."
+            )
+            summary_markdown = (
+                summary_markdown.rstrip()
+                + f"\n\n> **Novelty Honesty Notice:** {honesty_flags[-1]}\n"
+            )
+
         dossier_html_path: str | None = None
         if final_status == FinalReportStatus.VERIFIED:
             dossier_path = export_html_dossier(
@@ -1988,6 +2179,7 @@ class NeuroxStateMachine:
                 "status": final_status.value,
                 "failing_checks": failing_checks,
                 "anomaly_justifications": clean_justifications,
+                "honesty_flags": honesty_flags,
                 "dossier_html_path": dossier_html_path,
                 "artifacts": [a.model_dump(mode="json") for a in artifacts],
             },
@@ -2004,6 +2196,7 @@ class NeuroxStateMachine:
             summary_markdown=summary_markdown,
             failing_checks=failing_checks,
             anomaly_justifications=clean_justifications,
+            honesty_flags=honesty_flags,
             trace_path=str(exported_path),
             dossier_html_path=dossier_html_path,
             artifacts=artifacts,

@@ -157,6 +157,8 @@ class HypothesisRecord(BaseModel):
     governing_equations: list[str] = Field(default_factory=list)
     python_status: VerifierStatus = VerifierStatus.PENDING
     lean_status: VerifierStatus = VerifierStatus.PENDING
+    novelty_mechanism: str | None = None
+    discovery_phase: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -239,6 +241,12 @@ class SessionRecord(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
     final_status: FinalReportStatus | None = None
     final_report_path: str | None = None
+    two_phase_discovery: bool = False
+    discovery_phase: str = "STANDARD"
+    target_novelty_tier: int = 0
+    achieved_novelty_tier: int | None = None
+    novelty_audit_records: list[dict[str, Any]] = Field(default_factory=list)
+    negative_results: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class StateErrorResponse(BaseModel):
@@ -262,6 +270,7 @@ class FinalizeReportResult(BaseModel):
     summary_markdown: str
     failing_checks: list[str] = Field(default_factory=list)
     anomaly_justifications: dict[str, str] = Field(default_factory=dict)
+    honesty_flags: list[str] = Field(default_factory=list)
     trace_path: str
     dossier_html_path: str | None = None
     artifacts: list[ArtifactInfo] = Field(default_factory=list)

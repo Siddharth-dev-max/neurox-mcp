@@ -58,6 +58,8 @@ _WINDOWS_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"
 
 _NEUROX_CHECK_PATH = Path(__file__).with_name("neurox_check.py")
 _SCIENTIA_PATH = Path(__file__).with_name("scientia.py")
+_MATERIALS_DISC_PATH = Path(__file__).with_name("materials_discovery.py")
+_TOPOLOGY_DISC_PATH = Path(__file__).with_name("topology_discovery.py")
 _MODULE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,40}$")
 _RESERVED_MODULE_NAMES: frozenset[str] = frozenset(
     {
@@ -84,6 +86,13 @@ _RESERVED_MODULE_NAMES: frozenset[str] = frozenset(
         "pybamm",
         "pybammsolvers",
         "casadi",
+        "pymatgen",
+        "ase",
+        "chgnet",
+        "mace",
+        "pysindy",
+        "pysr",
+        "gplearn",
     }
 ) | frozenset(getattr(sys, "stdlib_module_names", ()))
 
@@ -95,6 +104,15 @@ ALLOWED_SOLVER_MODULES: frozenset[str] = frozenset(
         "pybammsolvers",
         "casadi",
         "anytree",
+        "pymatgen",
+        "ase",
+        "chgnet",
+        "mace",
+        "pysindy",
+        "pysr",
+        "gplearn",
+        "rdkit",
+        "skfem",
     }
 )
 
@@ -308,6 +326,8 @@ def _export_colab_handoff(
 
     neurox_check_source = _NEUROX_CHECK_PATH.read_text(encoding="utf-8")
     scientia_source = _SCIENTIA_PATH.read_text(encoding="utf-8")
+    mat_disc_source = _MATERIALS_DISC_PATH.read_text(encoding="utf-8")
+    topo_disc_source = _TOPOLOGY_DISC_PATH.read_text(encoding="utf-8")
     inlined_modules_blocks: list[str] = []
     for mod_rec in session_modules or []:
         m_name = str(mod_rec.get("module_name") or "").strip()
@@ -337,6 +357,16 @@ def _export_colab_handoff(
         f'    _sci_mod = _types.ModuleType("scientia")\n'
         f"    exec(_SCIENTIA_SOURCE, _sci_mod.__dict__)\n"
         f'    _sys.modules["scientia"] = _sci_mod\n\n'
+        f"_MAT_DISC_SOURCE = {mat_disc_source!r}\n\n"
+        f'if "materials_discovery" not in _sys.modules:\n'
+        f'    _md_mod = _types.ModuleType("materials_discovery")\n'
+        f"    exec(_MAT_DISC_SOURCE, _md_mod.__dict__)\n"
+        f'    _sys.modules["materials_discovery"] = _md_mod\n\n'
+        f"_TOPO_DISC_SOURCE = {topo_disc_source!r}\n\n"
+        f'if "topology_discovery" not in _sys.modules:\n'
+        f'    _td_mod = _types.ModuleType("topology_discovery")\n'
+        f"    exec(_TOPO_DISC_SOURCE, _td_mod.__dict__)\n"
+        f'    _sys.modules["topology_discovery"] = _td_mod\n\n'
         f"_NEUROX_CHECK_SOURCE = {neurox_check_source!r}\n\n"
         f'if "neurox_check" not in _sys.modules:\n'
         f'    _nc_mod = _types.ModuleType("neurox_check")\n'
@@ -437,6 +467,8 @@ def run_python_verifier(
         with tempfile.TemporaryDirectory(prefix="neurox_py_") as tmp:
             temp_dir = Path(tmp)
             shutil.copy2(_SCIENTIA_PATH, temp_dir / "scientia.py")
+            shutil.copy2(_MATERIALS_DISC_PATH, temp_dir / "materials_discovery.py")
+            shutil.copy2(_TOPOLOGY_DISC_PATH, temp_dir / "topology_discovery.py")
             shutil.copy2(_NEUROX_CHECK_PATH, temp_dir / "neurox_check.py")
             script_path = temp_dir / "script.py"
             script_path.write_text(python_code, encoding="utf-8")

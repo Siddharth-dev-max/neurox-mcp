@@ -2325,3 +2325,25 @@ design_experiment = _scientia_mod.design_experiment
 test_conjecture = _scientia_mod.test_conjecture
 run_adversarial_board = _scientia_mod.run_adversarial_board
 verify_regression_lock = _scientia_mod.verify_regression_lock
+discover_law_v2 = _scientia_mod.discover_law_v2
+discover_pde_v2 = _scientia_mod.discover_pde_v2
+
+# Additive Neurox Scientia v2.0 engines (standalone sibling or package import).
+try:
+    import materials_discovery as _mat_disc_mod  # type: ignore[import-not-found]
+except ImportError:
+    from neurox_mcp.verifiers import materials_discovery as _mat_disc_mod  # type: ignore[no-redef]
+
+_mat_disc_mod.set_audit_hook(_scientia_records.append, _failures.append)
+invent_crystal_candidates = _mat_disc_mod.invent_crystal_candidates
+invent_molecule_candidates = _mat_disc_mod.invent_molecule_candidates
+evaluate_candidate_stability = _mat_disc_mod.evaluate_candidate_stability
+
+try:
+    import topology_discovery as _topo_disc_mod  # type: ignore[import-not-found]
+except ImportError:
+    from neurox_mcp.verifiers import topology_discovery as _topo_disc_mod  # type: ignore[no-redef]
+
+_topo_disc_mod.set_audit_hook(_scientia_records.append)
+optimize_topology_2d = _topo_disc_mod.optimize_topology_2d
+

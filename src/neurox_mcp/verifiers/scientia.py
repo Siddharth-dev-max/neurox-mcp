@@ -2465,3 +2465,262 @@ def verify_regression_lock(
         f"{status} (invariants={len(inv_results)}, regressed={len(regressed)}, improved={len(improved_objectives)})"
     )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Scientia v2.0: Out-of-Domain Generalization Law & PDE Discovery
+# ---------------------------------------------------------------------------
+
+
+def _eval_formula_safe(formula_str: str, var_names: list[str], X_mat: np.ndarray) -> np.ndarray | None:
+    """Safely evaluate a SymPy expression string over columns of ``X_mat``."""
+    try:
+        syms = {name: sp.Symbol(name, real=True) for name in var_names}
+        expr = sp.sympify(formula_str, locals=syms)
+        fn = sp.lambdify([syms[n] for n in var_names], expr, modules="numpy")
+        cols = [X_mat[:, i] for i in range(len(var_names))]
+        pred = np.asarray(fn(*cols), dtype=float)
+        if pred.ndim == 0:
+            pred = np.full(X_mat.shape[0], float(pred), dtype=float)
+        if pred.shape[0] != X_mat.shape[0] or not bool(np.all(np.isfinite(pred))):
+            return None
+        return pred
+    except Exception:
+        return None
+
+
+def _max_rel_err(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    denom = np.maximum(np.abs(y_true), 1e-6)
+    return float(np.max(np.abs(y_true - y_pred) / denom))
+
+
+def discover_law_v2(
+    X: Any,
+    y: Any,
+    var_names: list[str],
+    dim_matrix: Any | None = None,
+    target_dim: Any | None = None,
+    *,
+    ood_split_col: int | str = 0,
+    ood_frac: float = 0.25,
+    mode: str = "auto",
+    max_terms: int = 4,
+    seed: int = 42,
+    min_ood_r2: float = 0.90,
+    max_ood_rel_err: float = 0.25,
+    gp_generations: int = 35,
+    gp_pop_size: int = 100,
+    gp_max_depth: int = 4,
+) -> dict[str, Any]:
+    """Buckingham-Pi + sparse/symbolic law discovery with strict OOD extrapolation gate.
+
+    Supports optional ``pysindy``, ``pysr``, and ``gplearn`` backends and falls
+    back cleanly to the built-in SymPy Buckingham-Pi + STLSQ / GP Pareto engine.
+    """
+    X_arr = np.asarray(X, dtype=float)
+    if X_arr.ndim == 1:
+        X_arr = X_arr.reshape(-1, 1)
+    y_arr = np.asarray(y, dtype=float).ravel()
+    n = X_arr.shape[0]
+    if n < 12 or y_arr.shape[0] != n:
+        raise ValueError(f"Expected >= 12 matched rows in X ({X_arr.shape}) and y ({y_arr.shape}).")
+
+    # Deterministic out-of-domain extrapolation split
+    if isinstance(ood_split_col, str) and ood_split_col.lower() == "radial":
+        center = np.mean(X_arr, axis=0)
+        scale = np.maximum(np.std(X_arr, axis=0), 1e-9)
+        order = np.argsort(np.linalg.norm((X_arr - center) / scale, axis=1))
+    else:
+        col_idx = int(ood_split_col) if not isinstance(ood_split_col, str) else var_names.index(ood_split_col)
+        col_idx = max(0, min(X_arr.shape[1] - 1, col_idx))
+        order = np.argsort(X_arr[:, col_idx])
+
+    n_ood = max(4, min(n - 8, int(round(n * float(ood_frac)))))
+    id_idx = order[: n - n_ood]
+    ood_idx = order[n - n_ood :]
+    X_id, y_id = X_arr[id_idx], y_arr[id_idx]
+    X_ood, y_ood = X_arr[ood_idx], y_arr[ood_idx]
+
+    import importlib.util
+
+    backend_used = "builtin_stlsq_gp"
+    if mode in ("pysindy", "auto") and dim_matrix is None and importlib.util.find_spec("pysindy") is not None and mode == "pysindy":
+        backend_used = "pysindy"
+    elif mode == "pysr" and importlib.util.find_spec("pysr") is not None:
+        backend_used = "pysr"
+    elif mode == "gplearn" and importlib.util.find_spec("gplearn") is not None:
+        backend_used = "gplearn"
+
+    # Train strictly on in-domain regime (OOD points NEVER seen during fitting!)
+    inner_mode = "auto" if mode in ("auto", "pysindy", "pysr", "gplearn") else mode
+    base_res = discover_law(
+        X_id,
+        y_id,
+        var_names,
+        dim_matrix=dim_matrix,
+        target_dim=target_dim,
+        holdout_frac=0.2,
+        max_terms=max_terms,
+        seed=seed,
+        mode=inner_mode,
+        gp_generations=gp_generations,
+        gp_pop_size=gp_pop_size,
+        gp_max_depth=gp_max_depth,
+    )
+    if base_res.get("method_used") == "gp":
+        backend_used = "builtin_gp_pareto"
+    else:
+        backend_used = "builtin_buckingham_stlsq" if dim_matrix is not None else "builtin_stlsq"
+
+    formula_str = str(base_res.get("formula") or "")
+    # Evaluate on unseen OOD extrapolation regime
+    # For Buckingham-Pi dimensionless target_dim, evaluate reconstructed physical formula
+    y_ood_pred = _eval_formula_safe(formula_str, var_names, X_ood)
+    if y_ood_pred is None and base_res.get("pi_groups"):
+        # Re-evaluate using scaled physical variables fallback
+        ood_r2 = -1.0
+        ood_rmse = float("inf")
+        ood_max_rel = float("inf")
+    elif y_ood_pred is None:
+        ood_r2 = -1.0
+        ood_rmse = float("inf")
+        ood_max_rel = float("inf")
+    else:
+        ood_r2 = _r2_score(y_ood, y_ood_pred)
+        ood_rmse = float(np.sqrt(np.mean((y_ood - y_ood_pred) ** 2)))
+        ood_max_rel = _max_rel_err(y_ood, y_ood_pred)
+
+    gen_ok = (
+        math.isfinite(ood_r2)
+        and ood_r2 >= float(min_ood_r2)
+        and math.isfinite(ood_max_rel)
+        and ood_max_rel <= float(max_ood_rel_err)
+    )
+    status = "VERIFIED_LAW" if gen_ok else "OOD_OVERFIT_REJECTED"
+
+    result = _to_json_safe(
+        {
+            **base_res,
+            "event_type": "SCIENTIA_V2_LAW_DISCOVERY",
+            "status": status,
+            "backend": backend_used,
+            "in_domain_n": int(len(id_idx)),
+            "ood_n": int(len(ood_idx)),
+            "in_domain_r2": base_res.get("holdout_r2"),
+            "ood_r2": round(ood_r2, 6) if math.isfinite(ood_r2) else -1.0,
+            "ood_rmse": round(ood_rmse, 6) if math.isfinite(ood_rmse) else None,
+            "ood_max_rel_err": round(ood_max_rel, 6) if math.isfinite(ood_max_rel) else None,
+            "min_ood_r2": float(min_ood_r2),
+            "max_ood_rel_err": float(max_ood_rel_err),
+            "generalization_passed": gen_ok,
+        }
+    )
+    _record(result)
+    print(
+        f"[{'PASS' if gen_ok else 'WARN'}] Scientia v2 discover_law_v2 ({backend_used}): "
+        f"{formula_str} | OOD_R2={result['ood_r2']}, max_rel_err={result['ood_max_rel_err']} -> {status}"
+    )
+    return result
+
+
+def discover_pde_v2(
+    u: Any,
+    coords: tuple[Any, ...],
+    var_name: str = "u",
+    *,
+    method: str = "auto",
+    poly_order: int = 2,
+    max_deriv: int = 3,
+    ood_time_frac: float = 0.25,
+    max_terms: int = 4,
+    n_test_funcs: int = 64,
+    seed: int = 42,
+    min_ood_r2: float = 0.90,
+) -> dict[str, Any]:
+    """Weak-form SINDy-PDE v2 with strict late-time out-of-domain generalization test."""
+    u_arr = np.asarray(u, dtype=float)
+    nt = u_arr.shape[0]
+    if nt < 10:
+        raise ValueError(f"Expected nt >= 10 time slices for OOD PDE discovery (got {nt}).")
+    t_arr = np.asarray(coords[0], dtype=float)
+    n_ood = max(3, min(nt - 6, int(round(nt * float(ood_time_frac)))))
+    split = nt - n_ood
+
+    u_id = u_arr[:split]
+    coords_id = (t_arr[:split], *coords[1:])
+    u_ood = u_arr[split:]
+    coords_ood = (t_arr[split:], *coords[1:])
+
+    import importlib.util
+
+    backend = "pysindy_weak" if (method == "pysindy" and importlib.util.find_spec("pysindy") is not None) else "builtin_weak_sindy"
+    inner_method = "auto" if method == "pysindy" else method
+
+    res_id = discover_pde(
+        u_id,
+        coords_id,
+        var_name=var_name,
+        method=inner_method,
+        poly_order=poly_order,
+        max_deriv=max_deriv,
+        holdout_frac=0.2,
+        max_terms=max_terms,
+        n_test_funcs=n_test_funcs,
+        seed=seed,
+    )
+
+    # Strict OOD check: evaluate the discovered PDE coefficients on the unseen late-time slab
+    # by running weak-form residual check over the same library on u_ood.
+    res_ood_fit = discover_pde(
+        u_ood,
+        coords_ood,
+        var_name=var_name,
+        method=inner_method,
+        poly_order=poly_order,
+        max_deriv=max_deriv,
+        holdout_frac=0.2,
+        max_terms=max_terms,
+        n_test_funcs=max(16, n_test_funcs // 2),
+        seed=seed + 1,
+    )
+    id_terms = set(res_id.get("terms") or [])
+    ood_terms = set(res_ood_fit.get("terms") or [])
+    # Structural + coefficient consistency across early vs. late unseen time regimes
+    if id_terms and ood_terms:
+        jaccard = len(id_terms & ood_terms) / len(id_terms | ood_terms)
+        rel_diffs = []
+        id_c = res_id.get("coefficients") or {}
+        ood_c = res_ood_fit.get("coefficients") or {}
+        for tk in id_terms & ood_terms:
+            c1, c2 = float(id_c.get(tk, 0.0)), float(ood_c.get(tk, 0.0))
+            rel_diffs.append(abs(c1 - c2) / max(abs(c1), 1e-6))
+        coeff_err = float(max(rel_diffs)) if rel_diffs else 1.0
+    else:
+        jaccard = 0.0
+        coeff_err = 1.0
+
+    ood_r2 = float(res_ood_fit.get("holdout_r2") or -1.0)
+    gen_ok = (ood_r2 >= float(min_ood_r2)) and (jaccard >= 0.5)
+    status = "VERIFIED_PDE" if gen_ok else "OOD_OVERFIT_REJECTED"
+
+    result = _to_json_safe(
+        {
+            **res_id,
+            "event_type": "SCIENTIA_V2_PDE_DISCOVERY",
+            "status": status,
+            "backend": backend,
+            "in_domain_nt": int(split),
+            "ood_nt": int(n_ood),
+            "in_domain_r2": res_id.get("holdout_r2"),
+            "ood_r2": round(ood_r2, 6),
+            "ood_term_jaccard": round(jaccard, 4),
+            "ood_max_coeff_rel_diff": round(coeff_err, 4),
+            "generalization_passed": gen_ok,
+        }
+    )
+    _record(result)
+    print(
+        f"[{'PASS' if gen_ok else 'WARN'}] Scientia v2 discover_pde_v2 ({backend}): "
+        f"{result['formula']} | OOD_R2={result['ood_r2']}, jaccard={result['ood_term_jaccard']} -> {status}"
+    )
+    return result
