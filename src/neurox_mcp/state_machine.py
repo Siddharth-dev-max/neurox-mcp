@@ -34,9 +34,16 @@ from neurox_mcp.models import (
 )
 from neurox_mcp.reporting.dossier_export import export_html_dossier
 from neurox_mcp.storage.db import NeuroxDB
+from neurox_mcp.verifiers.engineering_guardrails import (
+    audit_metrics_stoichiometry_hint,
+)
 from neurox_mcp.verifiers.lean_metrics import (
     evaluate_quantitative_targets,
     flatten_numeric_metrics,
+)
+
+VALIDATION_SCOPE_LABEL = (
+    "Analytical Model & Inequality Proof (Surrogate/Lumped-Parameter)"
 )
 
 _VERIFY_ALLOWED_STATES = {
@@ -444,6 +451,7 @@ class NeuroxStateMachine:
         session_id: str | None = None,
         two_phase_discovery: bool | None = None,
         target_novelty_tier: int | None = None,
+        min_trl: int | None = None,
     ) -> SessionRecord:
         goal_clean = goal.strip()
         domain_clean = domain.strip()
@@ -479,7 +487,25 @@ class NeuroxStateMachine:
         dd_enabled = preset_has_dd if deep_discovery is None else bool(deep_discovery)
         two_phase_on = bool(two_phase_discovery) if two_phase_discovery is not None else False
         eff_target_tier = int(target_novelty_tier) if target_novelty_tier is not None else (2 if two_phase_on else 0)
+        eff_min_trl: int | None = None
+        if min_trl is not None:
+            try:
+                eff_min_trl = int(min_trl)
+            except (TypeError, ValueError):
+                _raise_state_error(
+                    "INVALID_INPUT",
+                    f"min_trl must be an integer between 1 and 9 (got {min_trl!r}).",
+                    required_next_step="neurox_init_session",
+                )
+            if not (1 <= eff_min_trl <= 9):
+                _raise_state_error(
+                    "INVALID_INPUT",
+                    f"min_trl must be between 1 and 9 (got {eff_min_trl}).",
+                    required_next_step="neurox_init_session",
+                )
         dd_state = default_deep_discovery_state() if dd_enabled else {}
+        if eff_min_trl is not None:
+            dd_state["min_trl"] = eff_min_trl
         if two_phase_on or eff_target_tier > 0:
             dd_state["two_phase_discovery"] = two_phase_on
             dd_state["discovery_phase"] = "DIVERGENT_EXPLORATION" if two_phase_on else "STANDARD"
@@ -505,6 +531,7 @@ class NeuroxStateMachine:
             two_phase_discovery=two_phase_on,
             discovery_phase="DIVERGENT_EXPLORATION" if two_phase_on else "STANDARD",
             target_novelty_tier=eff_target_tier,
+            min_trl=eff_min_trl,
         )
         created = self.db.create_session(record)
         self.db.log_trace_event(
@@ -1371,6 +1398,44 @@ class NeuroxStateMachine:
                     effective_result.lean_metrics_path = None
                     effective_result.lean_metric_names = []
 
+        # Defense-in-depth: stoichiometry, drivetrain loss budget, and subsystem envelope guardrails.
+        eng_failures: list[str] = []
+        eng_code: str | None = None
+        for hint in audit_metrics_stoichiometry_hint(effective_result.metrics):
+            eng_failures.append(hint)
+            if eng_code is None:
+                eng_code = "STOICHIOMETRY_MASS_CONFLATION"
+        for b_chk in effective_result.bom_checks:
+            if isinstance(b_chk, dict) and b_chk.get("passed") is False:
+                b_fails = [str(x) for x in (b_chk.get("failures") or []) if str(x).strip()]
+                eng_failures.extend(b_fails or ["STOICHIOMETRY_MISMATCH: BOM stoichiometry check failed."])
+                if eng_code is None:
+                    eng_code = str(b_chk.get("error_code") or "STOICHIOMETRY_MISMATCH")
+        for l_chk in effective_result.loss_budget_checks:
+            if isinstance(l_chk, dict) and l_chk.get("passed") is False:
+                l_fails = [str(x) for x in (l_chk.get("failures") or []) if str(x).strip()]
+                eng_failures.extend(l_fails or ["LOSS_BUDGET_VIOLATION: Drivetrain loss budget failed."])
+                if eng_code is None:
+                    eng_code = str(l_chk.get("error_code") or "LOSS_BUDGET_VIOLATION")
+        for e_chk in effective_result.envelope_checks:
+            if isinstance(e_chk, dict) and e_chk.get("passed") is False:
+                e_fails = [str(x) for x in (e_chk.get("failures") or []) if str(x).strip()]
+                eng_failures.extend(e_fails or ["UNVERIFIED_SUBSYSTEM_ENVELOPE: Subsystem envelope check failed."])
+                if eng_code is None:
+                    eng_code = str(e_chk.get("error_code") or "UNVERIFIED_SUBSYSTEM_ENVELOPE")
+        if eng_failures and effective_result.passed:
+            effective_result.status = VerifierStatus.FAIL
+            effective_result.passed = False
+            effective_result.error_code = eng_code or "ENGINEERING_GUARDRAIL_FAILED"
+            effective_result.failures = _dedupe_preserve_order(
+                list(effective_result.failures) + eng_failures
+            )
+            effective_result.error = eng_failures[0]
+            effective_result.lean_metrics_path = None
+            effective_result.lean_metric_names = []
+        elif eng_code and effective_result.error_code is None:
+            effective_result.error_code = eng_code
+
         eff_status = _effective_status(effective_result)
         current_hyp = self.db.get_hypothesis(session_id, hypothesis_rev)
         assert current_hyp is not None
@@ -1640,6 +1705,22 @@ class NeuroxStateMachine:
                         effective_result.error_code = dd_gate_code
             session.deep_discovery_state = dd
 
+        if (
+            effective_result.bom_checks
+            or effective_result.loss_budget_checks
+            or effective_result.envelope_checks
+            or effective_result.material_trl_records
+        ):
+            eg_state = dict(session.deep_discovery_state or {})
+            eg_state["engineering_guardrails"] = {
+                "rev": hypothesis_rev,
+                "bom_checks": [r for r in effective_result.bom_checks if isinstance(r, dict)],
+                "loss_budget_checks": [r for r in effective_result.loss_budget_checks if isinstance(r, dict)],
+                "envelope_checks": [r for r in effective_result.envelope_checks if isinstance(r, dict)],
+                "material_trl_records": [r for r in effective_result.material_trl_records if isinstance(r, dict)],
+            }
+            session.deep_discovery_state = eg_state
+
         # Scientia: Two-Phase Wild-Idea Sandbox & Negative Result Ledger
         tp_state = dict(session.deep_discovery_state or {})
         tp_active = bool(tp_state.get("two_phase_discovery"))
@@ -1758,6 +1839,21 @@ class NeuroxStateMachine:
             trigger_failures=trigger_failures,
             deep_discovery_gate_code=dd_gate_code,
         )
+        eg_trl_recs = [
+            r for r in (effective_result.material_trl_records or [])
+            if isinstance(r, dict)
+        ]
+        eg_min_trl = session.min_trl if session.min_trl is not None else (session.deep_discovery_state or {}).get("min_trl")
+        eg_trl_threshold = max(7, int(eg_min_trl)) if eg_min_trl is not None else 7
+        eg_trl_shortfalls = [
+            r for r in eg_trl_recs
+            if isinstance(r.get("trl"), (int, float)) and int(r["trl"]) < eg_trl_threshold
+        ]
+        eg_env_flags = [
+            f"{e.get('subsystem_name') or 'subsystem'}: UNVERIFIED_SUBSYSTEM_ENVELOPE"
+            for e in (effective_result.envelope_checks or [])
+            if isinstance(e, dict) and e.get("passed") is False
+        ]
         return {
             "ok": True,
             "session_id": session_id,
@@ -1769,6 +1865,9 @@ class NeuroxStateMachine:
             "lean_metrics_path": effective_result.lean_metrics_path,
             "lean_metric_names": list(effective_result.lean_metric_names),
             "anomaly_flags": list(effective_result.anomaly_flags),
+            "manufacturability_trl_shortfall": bool(eg_trl_shortfalls),
+            "low_trl_materials": eg_trl_shortfalls,
+            "envelope_flags": eg_env_flags,
             "adversarial_challenge": effective_result.adversarial_challenge,
             "deep_discovery_status": effective_result.deep_discovery_status,
             "deep_discovery_details": dd_gate_details,
@@ -1915,10 +2014,57 @@ class NeuroxStateMachine:
         }
 
 
+        eg_meta = (session.deep_discovery_state or {}).get("engineering_guardrails") or {}
+        eg_trl_list = [r for r in (eg_meta.get("material_trl_records") or []) if isinstance(r, dict)]
+        if latest_verifier_runs["python"] is not None:
+            run_trl = [
+                r for r in (latest_verifier_runs["python"]["result"].get("material_trl_records") or [])
+                if isinstance(r, dict)
+            ]
+            if run_trl:
+                eg_trl_list = run_trl
+        st_min_trl = session.min_trl if session.min_trl is not None else (session.deep_discovery_state or {}).get("min_trl")
+        st_trl_threshold = max(7, int(st_min_trl)) if st_min_trl is not None else 7
+        st_low_trl = [
+            r for r in eg_trl_list
+            if isinstance(r.get("trl"), (int, float)) and int(r["trl"]) < st_trl_threshold
+        ]
+        st_env_list = [
+            e for e in (
+                (latest_verifier_runs["python"]["result"].get("envelope_checks") if latest_verifier_runs["python"] else None)
+                or eg_meta.get("envelope_checks")
+                or []
+            )
+            if isinstance(e, dict)
+        ]
+        st_env_flags = [
+            f"{e.get('subsystem_name') or 'subsystem'}: UNVERIFIED_SUBSYSTEM_ENVELOPE"
+            for e in st_env_list
+            if e.get("passed") is False
+        ]
+        cert_label = (
+            session.final_status.value
+            if session.final_status is not None
+            else (
+                FinalReportStatus.CONCEPT_VERIFIED_LOW_TRL.value
+                if (session.state in _FINALIZABLE_VERIFIED_STATES and st_low_trl)
+                else (
+                    FinalReportStatus.VERIFIED.value
+                    if session.state in _FINALIZABLE_VERIFIED_STATES
+                    else None
+                )
+            )
+        )
         return {
             "ok": True,
             "session": session.model_dump(mode="json"),
             "preset": preset.model_dump(mode="json"),
+            "min_trl": st_min_trl,
+            "manufacturability_trl_shortfall": bool(st_low_trl),
+            "low_trl_materials": st_low_trl,
+            "envelope_flags": st_env_flags,
+            "certification_label": cert_label,
+            "validation_scope": VALIDATION_SCOPE_LABEL,
             "remaining_iterations": remaining,
             "budget_exhausted": budget_exhausted,
             "grounding_count": grounding_count,
@@ -2059,7 +2205,61 @@ class NeuroxStateMachine:
             if current_hyp is not None
             else None
         )
+        honesty_flags: list[str] = []
+        bom_checks_final: list[dict[str, Any]] = []
+        loss_checks_final: list[dict[str, Any]] = []
+        env_checks_final: list[dict[str, Any]] = []
+        trl_records_final: list[dict[str, Any]] = []
+        trl_fallback_comparison: list[dict[str, Any]] = []
+
+        eg_stored = (session.deep_discovery_state or {}).get("engineering_guardrails") or {}
+        if latest_py is not None:
+            py_payload = latest_py["result"] or {}
+            bom_checks_final = [r for r in (py_payload.get("bom_checks") or []) if isinstance(r, dict)]
+            loss_checks_final = [r for r in (py_payload.get("loss_budget_checks") or []) if isinstance(r, dict)]
+            env_checks_final = [r for r in (py_payload.get("envelope_checks") or []) if isinstance(r, dict)]
+            trl_records_final = [r for r in (py_payload.get("material_trl_records") or []) if isinstance(r, dict)]
+        if not bom_checks_final:
+            bom_checks_final = [r for r in (eg_stored.get("bom_checks") or []) if isinstance(r, dict)]
+        if not loss_checks_final:
+            loss_checks_final = [r for r in (eg_stored.get("loss_budget_checks") or []) if isinstance(r, dict)]
+        if not env_checks_final:
+            env_checks_final = [r for r in (eg_stored.get("envelope_checks") or []) if isinstance(r, dict)]
+        if not trl_records_final:
+            trl_records_final = [r for r in (eg_stored.get("material_trl_records") or []) if isinstance(r, dict)]
+
         if final_status == FinalReportStatus.VERIFIED:
+            # Hard-block VERIFIED on stoichiometry, loss-budget, or unverified subsystem envelope failures.
+            if latest_py is not None:
+                stoich_hints = audit_metrics_stoichiometry_hint(latest_py["result"].get("metrics") or {})
+                if stoich_hints:
+                    _raise_state_error(
+                        "STOICHIOMETRY_MASS_CONFLATION",
+                        stoich_hints[0],
+                        session_id=session_id,
+                        current_state=session.state,
+                        required_next_step="neurox_verify_python",
+                        details={"failures": stoich_hints},
+                    )
+            for chk_list, default_code in (
+                (bom_checks_final, "STOICHIOMETRY_MISMATCH"),
+                (loss_checks_final, "LOSS_BUDGET_VIOLATION"),
+                (env_checks_final, "UNVERIFIED_SUBSYSTEM_ENVELOPE"),
+            ):
+                failed_entries = [c for c in chk_list if c.get("passed") is False]
+                if failed_entries:
+                    first = failed_entries[0]
+                    code = str(first.get("error_code") or default_code)
+                    fail_msgs = [str(x) for x in (first.get("failures") or []) if str(x).strip()]
+                    _raise_state_error(
+                        code,
+                        fail_msgs[0] if fail_msgs else f"Cannot finalize VERIFIED: {code}.",
+                        session_id=session_id,
+                        current_state=session.state,
+                        required_next_step="neurox_verify_python",
+                        details={"failed_checks": failed_entries},
+                    )
+
             req_offdesign = int((session.pareto_objective or {}).get("require_offdesign_min") or 0)
             if req_offdesign > 0 and latest_py is not None:
                 passed_cases = {
@@ -2118,10 +2318,151 @@ class NeuroxStateMachine:
                     },
                 )
 
+            # Material Manufacturability & TRL Gate
+            eff_min_trl = (
+                session.min_trl
+                if session.min_trl is not None
+                else (session.deep_discovery_state or {}).get("min_trl")
+            )
+            low_trl_recs = [
+                r for r in trl_records_final
+                if isinstance(r.get("trl"), (int, float)) and int(r["trl"]) < 7
+            ]
+            if eff_min_trl is not None and int(eff_min_trl) >= 7:
+                violating_trl = [
+                    r for r in trl_records_final
+                    if isinstance(r.get("trl"), (int, float)) and int(r["trl"]) < int(eff_min_trl)
+                ]
+                if violating_trl:
+                    mat_list = ", ".join(
+                        f"{r.get('material')} (TRL {r.get('trl')})"
+                        for r in violating_trl
+                    )
+                    _raise_state_error(
+                        "MANUFACTURABILITY_TRL_SHORTFALL",
+                        (
+                            f"Cannot finalize VERIFIED report with min_trl={eff_min_trl}: "
+                            f"candidate relies on low-TRL material(s): {mat_list}."
+                        ),
+                        session_id=session_id,
+                        current_state=session.state,
+                        required_next_step="neurox_verify_python",
+                        details={
+                            "min_trl": int(eff_min_trl),
+                            "low_trl_materials": violating_trl,
+                        },
+                    )
+            if low_trl_recs:
+                final_status = FinalReportStatus.CONCEPT_VERIFIED_LOW_TRL
+                seen_fb: set[str] = set()
+                for lr in low_trl_recs:
+                    for fb in (lr.get("trl7_fallback") or []):
+                        if isinstance(fb, dict):
+                            fk = str(fb.get("formula") or fb.get("name") or "")
+                            if fk and fk not in seen_fb:
+                                seen_fb.add(fk)
+                                trl_fallback_comparison.append(fb)
+                mat_desc = ", ".join(
+                    f"{r.get('material')} (TRL {r.get('trl')}, {r.get('manufacturability_tier')})"
+                    for r in low_trl_recs
+                )
+                fb_desc = ", ".join(
+                    f"{fb.get('formula')} (TRL {fb.get('trl')})"
+                    for fb in trl_fallback_comparison
+                ) or "REQUIRED — supply commercial TRL>=7 fallback (e.g. Sm2Co17 or heavy-RE-free Nd2Fe14B)"
+                honesty_flags.append(
+                    f"MANUFACTURABILITY_TRL_SHORTFALL: winning candidate relies on low-TRL material(s) "
+                    f"[{mat_desc}]; downgraded from VERIFIED to CONCEPT_VERIFIED_LOW_TRL. "
+                    f"TRL>=7 fallback(s): {fb_desc}."
+                )
+
         artifacts: list[ArtifactInfo] = []
         if latest_py is not None:
             for raw_artifact in latest_py["result"].get("artifacts") or []:
                 artifacts.append(ArtifactInfo.model_validate(raw_artifact))
+
+        ds_final = session.deep_discovery_state or {}
+        tgt_tier = int(ds_final.get("target_novelty_tier") or 0)
+        ach_tier = ds_final.get("achieved_novelty_tier")
+        if tgt_tier >= 2 and (ach_tier is None or int(ach_tier) < 2):
+            honesty_flags.append(
+                f"NOVELTY_TIER_SHORTFALL: session targeted Tier {tgt_tier} de novo discovery "
+                f"but achieved Tier {ach_tier if ach_tier is not None else 'unassessed'}."
+            )
+            summary_markdown = (
+                summary_markdown.rstrip()
+                + f"\n\n> **Novelty Honesty Notice:** {honesty_flags[-1]}\n"
+            )
+        for h_flag in honesty_flags:
+            if h_flag.startswith("MANUFACTURABILITY_TRL_SHORTFALL"):
+                summary_markdown = (
+                    summary_markdown.rstrip()
+                    + f"\n\n> **Manufacturability / TRL Notice:** {h_flag}\n"
+                )
+
+        # Build honest Validation Scope & Open Physical Risks ledger
+        latest_lean = (
+            self.db.get_latest_verifier_run(
+                session_id,
+                current_hyp.rev,
+                VerifierType.LEAN,
+            )
+            if current_hyp is not None
+            else None
+        )
+        proved_items: list[str] = []
+        if latest_py is not None and latest_py.get("passed"):
+            proved_items.append("Lumped-parameter / analytical Python assertions & target bounds")
+        if latest_lean is not None and latest_lean.get("passed"):
+            proved_items.append(
+                f"Lean 4 algebraic inequality proof ({VALIDATION_SCOPE_LABEL})"
+            )
+        if bom_checks_final and all(c.get("passed") for c in bom_checks_final):
+            proved_items.append("Stoichiometric BOM mass balance (pymatgen Composition / IUPAC)")
+        if loss_checks_final and all(c.get("passed") for c in loss_checks_final):
+            proved_items.append("Itemized multi-stage drivetrain loss budget consistency")
+        if env_checks_final and all(c.get("passed") for c in env_checks_final):
+            proved_items.append("Subsystem mechanical torque-density / stress envelope check")
+
+        open_physical_risks: list[dict[str, Any]] = [
+            {
+                "category": "PROVED_ALGEBRAICALLY",
+                "status": "PROVED" if proved_items else "PENDING",
+                "items": proved_items or ["No passing analytical/formal checks recorded."],
+            },
+            {
+                "category": "REQUIRES_3D_FEA_CFD_OR_HARDWARE_TEST",
+                "status": "OPEN",
+                "items": [
+                    "3D electromagnetic / structural FEA (local saturation, eddy currents, end-effects, stress concentrations).",
+                    "3D conjugate heat transfer / CFD (hotspot distribution, multiphase / oil-churning calibration).",
+                    "Hardware prototype validation (manufacturing tolerances, thermal cycling, fatigue, NVH, safety faults).",
+                ],
+            },
+        ]
+        for env_c in env_checks_final:
+            if env_c.get("passed") is False:
+                open_physical_risks.append(
+                    {
+                        "category": "UNVERIFIED_SUBSYSTEM_ENVELOPE",
+                        "status": "OPEN_HIGH",
+                        "items": [
+                            f"{env_c.get('subsystem_name')}: {env_c.get('torque_density_Nm_per_kg')} N*m/kg without verified AGMA/ISO 6336 stress calc."
+                        ],
+                    }
+                )
+        for lr in trl_records_final:
+            if isinstance(lr.get("trl"), (int, float)) and int(lr["trl"]) < 7:
+                open_physical_risks.append(
+                    {
+                        "category": "MANUFACTURABILITY_TRL_SHORTFALL",
+                        "status": "OPEN_HIGH",
+                        "items": [
+                            f"{lr.get('material')} is TRL {lr.get('trl')} ({lr.get('manufacturability_tier')}): "
+                            f"{lr.get('commercial_availability_note')}"
+                        ],
+                    }
+                )
 
         trace_path = self.db.trace_path_for(session_id)
         prev_state = session.state
@@ -2138,29 +2479,22 @@ class NeuroxStateMachine:
             hypothesis_rev=current_hyp.rev if current_hyp else None,
             payload={
                 "final_status": final_status.value,
+                "certification_label": final_status.value,
+                "validation_scope": VALIDATION_SCOPE_LABEL,
                 "iterations_used": session.iteration_count,
                 "max_iterations": preset.max_iterations,
                 "failing_checks": failing_checks,
                 "anomaly_justifications": clean_justifications,
+                "honesty_flags": honesty_flags,
                 "trace_path": str(trace_path),
             },
         )
-        honesty_flags: list[str] = []
-        ds_final = session.deep_discovery_state or {}
-        tgt_tier = int(ds_final.get("target_novelty_tier") or 0)
-        ach_tier = ds_final.get("achieved_novelty_tier")
-        if tgt_tier >= 2 and (ach_tier is None or int(ach_tier) < 2):
-            honesty_flags.append(
-                f"NOVELTY_TIER_SHORTFALL: session targeted Tier {tgt_tier} de novo discovery "
-                f"but achieved Tier {ach_tier if ach_tier is not None else 'unassessed'}."
-            )
-            summary_markdown = (
-                summary_markdown.rstrip()
-                + f"\n\n> **Novelty Honesty Notice:** {honesty_flags[-1]}\n"
-            )
 
         dossier_html_path: str | None = None
-        if final_status == FinalReportStatus.VERIFIED:
+        if final_status in {
+            FinalReportStatus.VERIFIED,
+            FinalReportStatus.CONCEPT_VERIFIED_LOW_TRL,
+        }:
             dossier_path = export_html_dossier(
                 self.db,
                 session_id,
@@ -2169,6 +2503,10 @@ class NeuroxStateMachine:
                 artifacts=artifacts,
                 failing_checks=failing_checks,
                 anomaly_justifications=clean_justifications,
+                validation_scope=VALIDATION_SCOPE_LABEL,
+                open_physical_risks=open_physical_risks,
+                honesty_flags=honesty_flags,
+                trl_fallback_comparison=trl_fallback_comparison,
             )
             dossier_html_path = str(dossier_path)
 
@@ -2177,6 +2515,14 @@ class NeuroxStateMachine:
             summary_markdown=summary_markdown,
             extra={
                 "status": final_status.value,
+                "certification_label": final_status.value,
+                "validation_scope": VALIDATION_SCOPE_LABEL,
+                "open_physical_risks": open_physical_risks,
+                "bom_checks": bom_checks_final,
+                "loss_budget_checks": loss_checks_final,
+                "envelope_checks": env_checks_final,
+                "material_trl_records": trl_records_final,
+                "trl_fallback_comparison": trl_fallback_comparison,
                 "failing_checks": failing_checks,
                 "anomaly_justifications": clean_justifications,
                 "honesty_flags": honesty_flags,
@@ -2197,6 +2543,9 @@ class NeuroxStateMachine:
             failing_checks=failing_checks,
             anomaly_justifications=clean_justifications,
             honesty_flags=honesty_flags,
+            certification_label=final_status.value,
+            validation_scope=VALIDATION_SCOPE_LABEL,
+            open_physical_risks=open_physical_risks,
             trace_path=str(exported_path),
             dossier_html_path=dossier_html_path,
             artifacts=artifacts,

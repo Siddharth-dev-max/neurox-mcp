@@ -15,21 +15,29 @@ import numpy as np
 
 _audit_record_fn: Callable[[dict[str, Any]], None] | None = None
 _audit_fail_fn: Callable[[str], None] | None = None
+_trl_record_fn: Callable[[dict[str, Any]], None] | None = None
 
 
 def set_audit_hook(
     record_fn: Callable[[dict[str, Any]], None] | None = None,
     fail_fn: Callable[[str], None] | None = None,
+    trl_record_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Bind optional audit-log and failure callbacks (used by ``neurox_check``)."""
-    global _audit_record_fn, _audit_fail_fn
+    global _audit_record_fn, _audit_fail_fn, _trl_record_fn
     _audit_record_fn = record_fn
     _audit_fail_fn = fail_fn
+    _trl_record_fn = trl_record_fn
 
 
 def _record(entry: dict[str, Any]) -> None:
     if _audit_record_fn is not None:
         _audit_record_fn(entry)
+
+
+def _record_trl(entry: dict[str, Any]) -> None:
+    if _trl_record_fn is not None:
+        _trl_record_fn(entry)
 
 
 def _to_json_safe(obj: Any) -> Any:
@@ -230,6 +238,197 @@ def _estimate_sa_score_fallback(smiles: str) -> float:
     return round(float(max(1.0, min(10.0, raw))), 3)
 
 
+def _tier_from_trl(trl: int, *, is_de_novo: bool = False) -> str:
+    if is_de_novo and trl <= 2:
+        return "DE_NOVO_UNSYNTHESIZED"
+    if trl >= 7:
+        return "COMMERCIAL_TRL7_PLUS"
+    if trl >= 4:
+        return "PILOT_TRL4_6"
+    if trl >= 2:
+        return "LAB_SCALE_TRL1_3"
+    return "DE_NOVO_UNSYNTHESIZED"
+
+
+_COMMERCIAL_TRL_CATALOG: dict[str, tuple[int, str]] = {
+    "Nd2Fe14B": (9, "Mature commercial sintered/bonded magnet produced at global scale."),
+    "Fe14Nd2B": (9, "Mature commercial sintered/bonded magnet produced at global scale."),
+    "Sm2Co17": (9, "Mature commercial high-temperature rare-earth magnet (TRL 9)."),
+    "SmCo5": (9, "Mature commercial high-temperature rare-earth magnet (TRL 9)."),
+    "Fe3Si": (9, "Commercial electrical steel / soft-magnetic silicon iron."),
+    "FeSi": (9, "Commercial electrical steel / soft-magnetic silicon iron."),
+    "SiC": (9, "Mature commercial power semiconductor / ceramic."),
+    "GaN": (9, "Mature commercial wide-bandgap semiconductor."),
+    "Si": (9, "Mature commercial semiconductor."),
+    "LiFePO4": (9, "Mature commercial cathode material."),
+    "LiCoO2": (9, "Mature commercial cathode material."),
+    "TiO2": (9, "Mature commercial oxide."),
+    "Al2O3": (9, "Mature commercial ceramic."),
+    "Cu": (9, "Mature commercial conductor."),
+    "Al": (9, "Mature commercial structural/electrical metal."),
+    "Fe": (9, "Mature commercial metal."),
+}
+
+_LAB_SCALE_TRL_CATALOG: dict[str, tuple[int, str, list[dict[str, Any]]]] = {
+    "Fe6Co6Sm": (
+        3,
+        "Bulk sintered ThMn12-type Sm(Fe,Co)12 magnet remains lab-scale (TRL 3) with phase-stability and coercivity-scale-up barriers; no mass-production supply chain.",
+        [
+            {
+                "formula": "Sm2Co17",
+                "trl": 9,
+                "manufacturability_tier": "COMMERCIAL_TRL7_PLUS",
+                "note": "Commercial high-T magnet (up to 300 C), ~240-260 kJ/m^3 BHmax, mature powder-metallurgy supply chain.",
+            },
+            {
+                "formula": "Nd2Fe14B",
+                "trl": 9,
+                "manufacturability_tier": "COMMERCIAL_TRL7_PLUS",
+                "note": "Heavy-RE-free grain-boundary-diffused / Dy-free Nd2Fe14B (TRL 9) for EV traction up to ~150-180 C.",
+            },
+        ],
+    ),
+    "SmFe12": (
+        3,
+        "ThMn12-type SmFe12 magnet is lab-scale (TRL 3); requires stabilization dopants and thin-film/rapid-quench routes not yet commercialized.",
+        [
+            {
+                "formula": "Sm2Co17",
+                "trl": 9,
+                "manufacturability_tier": "COMMERCIAL_TRL7_PLUS",
+                "note": "Commercial TRL 9 high-temperature magnet fallback.",
+            },
+            {
+                "formula": "Nd2Fe14B",
+                "trl": 9,
+                "manufacturability_tier": "COMMERCIAL_TRL7_PLUS",
+                "note": "Commercial TRL 9 heavy-RE-free Nd2Fe14B fallback.",
+            },
+        ],
+    ),
+}
+
+_DEFAULT_MAGNET_FALLBACKS: list[dict[str, Any]] = [
+    {
+        "formula": "Sm2Co17",
+        "trl": 9,
+        "manufacturability_tier": "COMMERCIAL_TRL7_PLUS",
+        "note": "Commercial high-temperature rare-earth magnet (TRL 9).",
+    },
+    {
+        "formula": "Nd2Fe14B",
+        "trl": 9,
+        "manufacturability_tier": "COMMERCIAL_TRL7_PLUS",
+        "note": "Heavy-RE-free commercial sintered Nd2Fe14B (TRL 9).",
+    },
+]
+
+
+def _normalize_formula_key(formula: str) -> str:
+    return re.sub(r"\s+", "", str(formula or "")).strip()
+
+
+def _is_thmn12_like_sm_feco(formula: str) -> bool:
+    try:
+        comp = _parse_formula(formula)
+    except Exception:
+        return False
+    sm = float(comp.get("Sm", 0.0))
+    tm = float(comp.get("Fe", 0.0)) + float(comp.get("Co", 0.0))
+    if sm > 0.0 and tm > 0.0:
+        ratio = tm / sm
+        return 9.5 <= ratio <= 14.0
+    return False
+
+
+def classify_material_trl(
+    formula_or_dict: str | dict[str, Any],
+    *,
+    trl: int | None = None,
+    is_de_novo: bool = False,
+    commercial_availability_note: str | None = None,
+    trl7_fallback: list[dict[str, Any]] | None = None,
+    record_audit: bool = True,
+) -> dict[str, Any]:
+    """Classify a material candidate's manufacturability TRL (1-9) and TRL>=7 fallbacks."""
+    if isinstance(formula_or_dict, dict):
+        name = str(
+            formula_or_dict.get("formula")
+            or formula_or_dict.get("smiles")
+            or formula_or_dict.get("name")
+            or "unknown"
+        ).strip()
+        if trl is None and formula_or_dict.get("trl") is not None:
+            trl = int(formula_or_dict["trl"])
+        if not is_de_novo and formula_or_dict.get("is_de_novo"):
+            is_de_novo = True
+        if commercial_availability_note is None and formula_or_dict.get("commercial_availability_note"):
+            commercial_availability_note = str(formula_or_dict["commercial_availability_note"])
+        if trl7_fallback is None and isinstance(formula_or_dict.get("trl7_fallback"), list):
+            trl7_fallback = list(formula_or_dict["trl7_fallback"])
+    else:
+        name = str(formula_or_dict or "unknown").strip()
+
+    key = _normalize_formula_key(name)
+    resolved_fallback: list[dict[str, Any]] = list(trl7_fallback) if trl7_fallback else []
+
+    if trl is not None:
+        resolved_trl = max(1, min(9, int(trl)))
+        note = commercial_availability_note or (
+            "Caller-declared commercial TRL>=7 material."
+            if resolved_trl >= 7
+            else f"Caller-declared low-TRL material (TRL {resolved_trl} < 7); requires commercial fallback comparison."
+        )
+        if resolved_trl < 7 and not resolved_fallback:
+            resolved_fallback = list(_DEFAULT_MAGNET_FALLBACKS) if _is_thmn12_like_sm_feco(key) else []
+    elif is_de_novo:
+        resolved_trl = 1
+        note = commercial_availability_note or (
+            "De novo computationally proposed candidate; un-synthesized at lab/commercial scale (TRL 1)."
+        )
+        if not resolved_fallback and _is_thmn12_like_sm_feco(key):
+            resolved_fallback = list(_DEFAULT_MAGNET_FALLBACKS)
+    elif key in _COMMERCIAL_TRL_CATALOG:
+        resolved_trl, note = _COMMERCIAL_TRL_CATALOG[key]
+        if commercial_availability_note:
+            note = commercial_availability_note
+    elif key in _LAB_SCALE_TRL_CATALOG:
+        resolved_trl, note, default_fb = _LAB_SCALE_TRL_CATALOG[key]
+        if commercial_availability_note:
+            note = commercial_availability_note
+        if not resolved_fallback:
+            resolved_fallback = list(default_fb)
+    elif _is_thmn12_like_sm_feco(key):
+        resolved_trl = 3
+        note = commercial_availability_note or (
+            f"Bulk sintered ThMn12-type '{name}' magnet remains lab-scale (TRL 3); "
+            "not commercially available at production volume."
+        )
+        if not resolved_fallback:
+            resolved_fallback = list(_DEFAULT_MAGNET_FALLBACKS)
+    else:
+        # Uncatalogued composition -> conservative lab-scale default (TRL 3)
+        resolved_trl = 3
+        note = commercial_availability_note or (
+            f"Material '{name}' is not in the commercial TRL>=7 catalog; "
+            "conservatively classified as LAB_SCALE_TRL1_3 pending vendor datasheet confirmation."
+        )
+
+    tier = _tier_from_trl(resolved_trl, is_de_novo=is_de_novo and resolved_trl <= 2)
+    entry: dict[str, Any] = {
+        "event_type": "MATERIAL_TRL_CLASSIFICATION",
+        "material": name,
+        "trl": int(resolved_trl),
+        "manufacturability_tier": tier,
+        "commercial_availability_note": note,
+        "trl7_fallback": resolved_fallback,
+        "shortfall": int(resolved_trl) < 7,
+    }
+    if record_audit:
+        _record_trl(entry)
+    return entry
+
+
 def invent_crystal_candidates(
     base_formula: str,
     substitutions: dict[str, list[str]] | None = None,
@@ -263,6 +462,7 @@ def invent_crystal_candidates(
         if check_charge_neutral and not neutral:
             return
         seen.add(fname)
+        trl_meta = classify_material_trl(fname, is_de_novo=True, record_audit=False)
         candidates.append(
             {
                 "formula": fname,
@@ -273,6 +473,9 @@ def invent_crystal_candidates(
                 "charge_residual": round(float(residual), 5),
                 "oxidation_states": ox_map,
                 "candidate_type": "crystal",
+                "trl": trl_meta["trl"],
+                "manufacturability_tier": trl_meta["manufacturability_tier"],
+                "commercial_availability_note": trl_meta["commercial_availability_note"],
             }
         )
 
@@ -429,6 +632,14 @@ def invent_molecule_candidates(
                     float(max(1.0, min(10.0, 1.4 + 0.012 * mw + 0.55 * rings + 0.18 * rot))),
                     3,
                 )
+                trl_meta = classify_material_trl(
+                    canon,
+                    is_de_novo=True,
+                    commercial_availability_note=(
+                        "De novo mutated molecule; requires experimental synthesis route & toxicity screening (TRL 1)."
+                    ),
+                    record_audit=False,
+                )
                 candidates.append(
                     {
                         "smiles": canon,
@@ -442,18 +653,32 @@ def invent_molecule_candidates(
                         "lipinski_ok": lipinski_ok,
                         "sa_score": sa_score,
                         "candidate_type": "molecule",
+                        "trl": trl_meta["trl"],
+                        "manufacturability_tier": trl_meta["manufacturability_tier"],
+                        "commercial_availability_note": trl_meta["commercial_availability_note"],
                     }
                 )
             else:
                 if mutated in seen:
                     continue
                 seen.add(mutated)
+                trl_meta = classify_material_trl(
+                    mutated,
+                    is_de_novo=True,
+                    commercial_availability_note=(
+                        "De novo mutated molecule; requires experimental synthesis route & toxicity screening (TRL 1)."
+                    ),
+                    record_audit=False,
+                )
                 candidates.append(
                     {
                         "smiles": mutated,
                         "mutation": label,
                         "sa_score": _estimate_sa_score_fallback(mutated),
                         "candidate_type": "molecule",
+                        "trl": trl_meta["trl"],
+                        "manufacturability_tier": trl_meta["manufacturability_tier"],
+                        "commercial_availability_note": trl_meta["commercial_availability_note"],
                     }
                 )
             break  # one clean substitution per rule keeps candidate diversity high
@@ -524,8 +749,11 @@ def evaluate_candidate_stability(
             formula_str = str(candidate.get("formula") or "")
     elif isinstance(candidate, str):
         s = candidate.strip()
-        # Heuristic: SMILES commonly contains lowercase organic tokens, '=', '#', '(', ')', rings
-        if any(ch in s for ch in ("=", "#", "(", ")", "[", "]", "@", "/", "\\")) or re.search(r"[cnos]", s):
+        # Heuristic: SMILES commonly contains structural symbols or lowercase aromatic tokens
+        # (avoid matching element symbols like Co, Sc, Sn, Os, Mo where [cnos] follows an uppercase letter).
+        if any(ch in s for ch in ("=", "#", "(", ")", "[", "]", "@", "/", "\\")) or re.search(
+            r"(?<![A-Z])[cnos]", s
+        ):
             is_molecule = True
             smiles_str = s
         else:
@@ -559,11 +787,23 @@ def evaluate_candidate_stability(
             rot = int(rdMolDescriptors.CalcNumRotatableBonds(mol))
             sa = round(float(max(1.0, min(10.0, 1.4 + 0.012 * mw + 0.55 * rings + 0.18 * rot))), 3)
             cls = "SYNTHESIZABLE" if sa <= 5.5 else ("MODERATELY_COMPLEX" if sa <= 7.5 else "HARD_TO_SYNTHESIZE")
+            canon_smi = Chem.MolToSmiles(mol, canonical=True)
+            trl_meta_mol = classify_material_trl(
+                canon_smi,
+                trl=(candidate.get("trl") if isinstance(candidate, dict) and candidate.get("trl") is not None else None),
+                is_de_novo=(bool(candidate.get("is_de_novo")) if isinstance(candidate, dict) else True),
+                commercial_availability_note=(
+                    str(candidate["commercial_availability_note"])
+                    if isinstance(candidate, dict) and candidate.get("commercial_availability_note")
+                    else "Candidate molecule; commercial manufacturability & regulatory clearance unverified (TRL 1)."
+                ),
+                record_audit=True,
+            )
             res_mol = _to_json_safe(
                 {
                     "event_type": "SCIENTIA_V2_STABILITY_EVAL",
                     "candidate_type": "molecule",
-                    "smiles": Chem.MolToSmiles(mol, canonical=True),
+                    "smiles": canon_smi,
                     "valid": True,
                     "mw": round(mw, 3),
                     "logp": round(logp, 3),
@@ -571,11 +811,25 @@ def evaluate_candidate_stability(
                     "sa_score": sa,
                     "stability_class": cls,
                     "backend": "rdkit",
+                    "trl": trl_meta_mol["trl"],
+                    "manufacturability_tier": trl_meta_mol["manufacturability_tier"],
+                    "commercial_availability_note": trl_meta_mol["commercial_availability_note"],
                 }
             )
             _record(res_mol)
             return res_mol
         sa = _estimate_sa_score_fallback(smiles_str)
+        trl_meta_mol_fb = classify_material_trl(
+            smiles_str,
+            trl=(candidate.get("trl") if isinstance(candidate, dict) and candidate.get("trl") is not None else None),
+            is_de_novo=(bool(candidate.get("is_de_novo")) if isinstance(candidate, dict) else True),
+            commercial_availability_note=(
+                str(candidate["commercial_availability_note"])
+                if isinstance(candidate, dict) and candidate.get("commercial_availability_note")
+                else "Candidate molecule; commercial manufacturability & regulatory clearance unverified (TRL 1)."
+            ),
+            record_audit=True,
+        )
         res_mol_fb = _to_json_safe(
             {
                 "event_type": "SCIENTIA_V2_STABILITY_EVAL",
@@ -585,6 +839,9 @@ def evaluate_candidate_stability(
                 "sa_score": sa,
                 "stability_class": "SYNTHESIZABLE" if sa <= 5.5 else "HARD_TO_SYNTHESIZE",
                 "backend": "analytical_fallback",
+                "trl": trl_meta_mol_fb["trl"],
+                "manufacturability_tier": trl_meta_mol_fb["manufacturability_tier"],
+                "commercial_availability_note": trl_meta_mol_fb["commercial_availability_note"],
             }
         )
         _record(res_mol_fb)
@@ -672,11 +929,22 @@ def evaluate_candidate_stability(
     else:
         stability_class = "UNSTABLE"
 
+    trl_meta = classify_material_trl(
+        formula_fmt := _format_formula(comp),
+        trl=(candidate.get("trl") if isinstance(candidate, dict) and candidate.get("trl") is not None else None),
+        is_de_novo=(bool(candidate.get("is_de_novo")) if isinstance(candidate, dict) else False),
+        commercial_availability_note=(
+            str(candidate["commercial_availability_note"])
+            if isinstance(candidate, dict) and candidate.get("commercial_availability_note")
+            else None
+        ),
+        record_audit=True,
+    )
     result = _to_json_safe(
         {
             "event_type": "SCIENTIA_V2_STABILITY_EVAL",
             "candidate_type": "crystal",
-            "formula": _format_formula(comp),
+            "formula": formula_fmt,
             "backend": backend,
             "hull_method": hull_method,
             "charge_neutral": neutral,
@@ -686,6 +954,10 @@ def evaluate_candidate_stability(
             "strain_penalty_ev_atom": round(float(strain_ev_atom), 5),
             "e_hull_ev_atom": round(float(e_hull_ev_atom), 5),
             "stability_class": stability_class,
+            "trl": trl_meta["trl"],
+            "manufacturability_tier": trl_meta["manufacturability_tier"],
+            "commercial_availability_note": trl_meta["commercial_availability_note"],
+            "trl7_fallback": trl_meta["trl7_fallback"],
         }
     )
     _record(result)
@@ -694,6 +966,7 @@ def evaluate_candidate_stability(
 
 __all__ = [
     "set_audit_hook",
+    "classify_material_trl",
     "invent_crystal_candidates",
     "invent_molecule_candidates",
     "evaluate_candidate_stability",

@@ -51,6 +51,7 @@ class VerifierStatus(StrEnum):
 
 class FinalReportStatus(StrEnum):
     VERIFIED = "VERIFIED"
+    CONCEPT_VERIFIED_LOW_TRL = "CONCEPT_VERIFIED_LOW_TRL"
     UNVERIFIED_GAPS = "UNVERIFIED_GAPS"
 
 
@@ -182,6 +183,10 @@ class PythonVerificationResult(BaseModel):
     physical_bounds: list[dict[str, Any]] = Field(default_factory=list)
     pareto_optimization: list[dict[str, Any]] = Field(default_factory=list)
     scientia_records: list[dict[str, Any]] = Field(default_factory=list)
+    bom_checks: list[dict[str, Any]] = Field(default_factory=list)
+    loss_budget_checks: list[dict[str, Any]] = Field(default_factory=list)
+    envelope_checks: list[dict[str, Any]] = Field(default_factory=list)
+    material_trl_records: list[dict[str, Any]] = Field(default_factory=list)
     adversarial_challenge: dict[str, Any] | None = None
     deep_discovery_status: dict[str, Any] = Field(default_factory=dict)
     anomaly_flags: list[dict[str, Any]] = Field(default_factory=list)
@@ -247,6 +252,7 @@ class SessionRecord(BaseModel):
     achieved_novelty_tier: int | None = None
     novelty_audit_records: list[dict[str, Any]] = Field(default_factory=list)
     negative_results: list[dict[str, Any]] = Field(default_factory=list)
+    min_trl: int | None = None
 
 
 class StateErrorResponse(BaseModel):
@@ -271,6 +277,9 @@ class FinalizeReportResult(BaseModel):
     failing_checks: list[str] = Field(default_factory=list)
     anomaly_justifications: dict[str, str] = Field(default_factory=dict)
     honesty_flags: list[str] = Field(default_factory=list)
+    certification_label: str | None = None
+    validation_scope: str | None = None
+    open_physical_risks: list[dict[str, Any]] = Field(default_factory=list)
     trace_path: str
     dossier_html_path: str | None = None
     artifacts: list[ArtifactInfo] = Field(default_factory=list)

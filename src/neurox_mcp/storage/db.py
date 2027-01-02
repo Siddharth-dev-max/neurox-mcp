@@ -252,6 +252,7 @@ class NeuroxDB:
         raw_pareto = row["pareto_objective_json"] if "pareto_objective_json" in cols else None
         raw_dd_enabled = bool(row["deep_discovery"]) if "deep_discovery" in cols and row["deep_discovery"] is not None else False
         raw_dd_state = row["deep_discovery_state_json"] if "deep_discovery_state_json" in cols and row["deep_discovery_state_json"] else "{}"
+        parsed_dd_state = json.loads(raw_dd_state)
         raw_base_rev = row["baseline_rev"] if "baseline_rev" in cols else None
         raw_base_metrics = row["baseline_metrics_json"] if "baseline_metrics_json" in cols and row["baseline_metrics_json"] else "{}"
         return SessionRecord(
@@ -264,7 +265,12 @@ class NeuroxDB:
             physical_constraints=json.loads(row["physical_constraints_json"]),
             pareto_objective=json.loads(raw_pareto) if raw_pareto else None,
             deep_discovery=raw_dd_enabled,
-            deep_discovery_state=json.loads(raw_dd_state),
+            deep_discovery_state=parsed_dd_state,
+            min_trl=(
+                int(parsed_dd_state["min_trl"])
+                if isinstance(parsed_dd_state, dict) and parsed_dd_state.get("min_trl") is not None
+                else None
+            ),
             baseline_rev=raw_base_rev,
             baseline_metrics=json.loads(raw_base_metrics),
             anomaly_flags=json.loads(raw_flags),
@@ -971,6 +977,19 @@ class NeuroxDB:
                 payload["summary_markdown"] = summary_markdown
             if extra is not None:
                 payload["finalization"] = extra
+                for key in (
+                    "certification_label",
+                    "validation_scope",
+                    "open_physical_risks",
+                    "honesty_flags",
+                    "bom_checks",
+                    "loss_budget_checks",
+                    "envelope_checks",
+                    "material_trl_records",
+                    "trl_fallback_comparison",
+                ):
+                    if extra.get(key):
+                        payload[key] = extra[key]
             ds_meta = session.deep_discovery_state or {}
             if ds_meta.get("negative_results"):
                 payload["negative_results"] = ds_meta["negative_results"]

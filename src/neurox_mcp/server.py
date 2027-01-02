@@ -151,6 +151,7 @@ def create_server(
         deep_discovery: bool | None = None,
         two_phase_discovery: bool | None = None,
         target_novelty_tier: int | None = None,
+        min_trl: int | None = None,
     ) -> dict[str, Any]:
         """Start a new discovery session and return its session_id, preset limits, and initial state."""
         try:
@@ -174,6 +175,7 @@ def create_server(
                 deep_discovery=deep_discovery,
                 two_phase_discovery=two_phase_discovery,
                 target_novelty_tier=target_novelty_tier,
+                min_trl=min_trl,
             )
             preset = get_effort_preset(session.effort_level)
             return {

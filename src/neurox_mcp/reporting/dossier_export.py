@@ -631,6 +631,175 @@ def _detect_active_solvers(py_result: dict[str, Any]) -> list[str]:
     return sorted(solvers_seen)
 
 
+def _render_engineering_guardrails_section(
+    session: Any,
+    py_res: dict[str, Any] | None = None,
+    *,
+    validation_scope: str | None = None,
+    open_physical_risks: list[dict[str, Any]] | None = None,
+    honesty_flags: list[str] | None = None,
+    trl_fallback_comparison: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """Return ``(scope_and_risks_html, engineering_guardrails_html)``."""
+    scope_txt = (
+        validation_scope
+        or "Analytical Model & Inequality Proof (Surrogate/Lumped-Parameter)"
+    )
+    risks = list(open_physical_risks or [])
+    if not risks:
+        risks = [
+            {
+                "category": "PROVED_ALGEBRAICALLY",
+                "status": "PROVED",
+                "items": ["Lumped-parameter / analytical model & inequality bounds (not 3D FEA/CFD)."],
+            },
+            {
+                "category": "REQUIRES_3D_FEA_CFD_OR_HARDWARE_TEST",
+                "status": "OPEN",
+                "items": [
+                    "3D EM/structural FEA, 3D conjugate CFD, and hardware prototype testing remain outside this proof scope."
+                ],
+            },
+        ]
+    risk_rows = []
+    for rk in risks:
+        if not isinstance(rk, dict):
+            continue
+        st_u = str(rk.get("status") or "OPEN").upper()
+        cls = "badge-ok" if st_u == "PROVED" else "badge-fail" if "HIGH" in st_u else "badge-warn"
+        items_html = "<br/>".join(_esc(x) for x in (rk.get("items") or []))
+        risk_rows.append(
+            f"<tr><td><code>{_esc(rk.get('category'))}</code></td>"
+            f"<td><span class='badge {cls}'>{_esc(st_u)}</span></td>"
+            f"<td>{items_html}</td></tr>"
+        )
+    flag_banner = ""
+    if honesty_flags:
+        flag_li = "".join(f"<li>{_esc(f)}</li>" for f in honesty_flags)
+        flag_banner = (
+            "<div style='margin-top:12px;padding:10px 14px;border-left:4px solid var(--warn);"
+            "background:rgba(245,158,11,0.12);border-radius:6px;'>"
+            f"<strong>Honesty &amp; Manufacturability Flags:</strong><ul style='margin:6px 0 0 18px;'>{flag_li}</ul></div>"
+        )
+    scope_html = (
+        "<h2>Validation Scope &amp; Open Physical Risks</h2>"
+        "<div class='card'>"
+        f"<p><span class='badge badge-info'>Scope: {_esc(scope_txt)}</span></p>"
+        "<p style='color:#cbd5e1;font-size:0.86rem;'>Lean 4 / Z3 proofs certify consistency of the "
+        "submitted analytical/surrogate equations and inequality bounds only — they do <strong>not</strong> "
+        "constitute 3D EM FEA, CFD, or hardware-ready certification.</p>"
+        "<table><thead><tr><th>Category</th><th>Status</th><th>Items</th></tr></thead>"
+        f"<tbody>{''.join(risk_rows)}</tbody></table>{flag_banner}</div>"
+    )
+
+    eg_stored = (getattr(session, "deep_discovery_state", None) or {}).get("engineering_guardrails") or {}
+    bom_list = [r for r in ((py_res or {}).get("bom_checks") or eg_stored.get("bom_checks") or []) if isinstance(r, dict)]
+    loss_list = [r for r in ((py_res or {}).get("loss_budget_checks") or eg_stored.get("loss_budget_checks") or []) if isinstance(r, dict)]
+    env_list = [r for r in ((py_res or {}).get("envelope_checks") or eg_stored.get("envelope_checks") or []) if isinstance(r, dict)]
+    trl_list = [r for r in ((py_res or {}).get("material_trl_records") or eg_stored.get("material_trl_records") or []) if isinstance(r, dict)]
+    fb_list = [r for r in (trl_fallback_comparison or []) if isinstance(r, dict)]
+    if not fb_list:
+        seen_fb: set[str] = set()
+        for tr in trl_list:
+            for fb in (tr.get("trl7_fallback") or []):
+                if isinstance(fb, dict):
+                    fk = str(fb.get("formula") or fb.get("name") or "")
+                    if fk and fk not in seen_fb:
+                        seen_fb.add(fk)
+                        fb_list.append(fb)
+
+    parts: list[str] = []
+    if bom_list:
+        b_rows = []
+        for bc in bom_list:
+            st = '<span class="badge badge-ok">PASS</span>' if bc.get("passed") else '<span class="badge badge-fail">FAIL</span>'
+            b_rows.append(
+                f"<tr><td>{st}</td><td><code>{_fmt_num(bc.get('total_declared_mass_kg'))} kg</code></td>"
+                f"<td><code>{_fmt_num(bc.get('total_corrected_mass_kg'))} kg</code></td>"
+                f"<td><code>{_fmt_num(bc.get('adversarial_corrected_mass_kg'))} kg</code></td>"
+                f"<td><code>{_esc(', '.join(bc.get('backends') or []) or '—')}</code></td></tr>"
+            )
+        parts.append(
+            "<h3>BOM Stoichiometry &amp; Mass-Accounting Audit</h3>"
+            "<table><thead><tr><th>Status</th><th>Declared Mass</th><th>Corrected Mass</th>"
+            "<th>Adversarial Mass</th><th>Backend</th></tr></thead>"
+            f"<tbody>{''.join(b_rows)}</tbody></table>"
+        )
+    if loss_list:
+        l_rows = []
+        for lc in loss_list:
+            st = '<span class="badge badge-ok">PASS</span>' if lc.get("passed") else '<span class="badge badge-fail">FAIL</span>'
+            l_rows.append(
+                f"<tr><td>{st}</td><td><code>{_fmt_num(lc.get('eta_system_pct'))}%</code></td>"
+                f"<td><code>{_fmt_num(lc.get('eta_product_pct'))}%</code></td>"
+                f"<td><code>{_fmt_num(lc.get('sum_loss_W'))} W</code></td>"
+                f"<td><code>{_esc(', '.join(lc.get('missing_categories') or []) or 'none')}</code></td></tr>"
+            )
+        parts.append(
+            "<h3>Drivetrain Loss-Budget Verification</h3>"
+            "<table><thead><tr><th>Status</th><th>η System</th><th>η Product</th>"
+            "<th>Itemized Loss Sum</th><th>Missing Stages</th></tr></thead>"
+            f"<tbody>{''.join(l_rows)}</tbody></table>"
+        )
+    if env_list:
+        e_rows = []
+        for ec in env_list:
+            st = '<span class="badge badge-ok">PASS</span>' if ec.get("passed") else '<span class="badge badge-fail">UNVERIFIED_SUBSYSTEM_ENVELOPE</span>'
+            e_rows.append(
+                f"<tr><td><code>{_esc(ec.get('subsystem_name'))}</code></td><td>{st}</td>"
+                f"<td><code>{_fmt_num(ec.get('torque_density_Nm_per_kg'))} N·m/kg</code></td>"
+                f"<td><code>{_esc(ec.get('stress_standard') or 'none')}</code></td>"
+                f"<td><code>{_fmt_num(ec.get('bending_sf'))} / {_fmt_num(ec.get('contact_sf'))}</code></td></tr>"
+            )
+        parts.append(
+            "<h3>Subsystem Mechanical Envelope</h3>"
+            "<table><thead><tr><th>Subsystem</th><th>Status</th><th>Torque Density</th>"
+            "<th>Standard</th><th>Bending / Contact SF</th></tr></thead>"
+            f"<tbody>{''.join(e_rows)}</tbody></table>"
+        )
+    if trl_list:
+        t_rows = []
+        for tr in trl_list:
+            trl_v = int(tr.get("trl") or 0)
+            st = (
+                f'<span class="badge badge-ok">TRL {trl_v}</span>'
+                if trl_v >= 7
+                else f'<span class="badge badge-warn">TRL {trl_v} (SHORTFALL)</span>'
+            )
+            t_rows.append(
+                f"<tr><td><code>{_esc(tr.get('material'))}</code></td><td>{st}</td>"
+                f"<td><code>{_esc(tr.get('manufacturability_tier'))}</code></td>"
+                f"<td>{_esc(tr.get('commercial_availability_note'))}</td></tr>"
+            )
+        fb_html = ""
+        if fb_list:
+            fb_rows = "".join(
+                f"<tr><td><code>{_esc(fb.get('formula') or fb.get('name'))}</code></td>"
+                f"<td><span class='badge badge-ok'>TRL {_esc(fb.get('trl'))}</span></td>"
+                f"<td><code>{_esc(fb.get('manufacturability_tier') or 'COMMERCIAL_TRL7_PLUS')}</code></td>"
+                f"<td>{_esc(fb.get('note') or '')}</td></tr>"
+                for fb in fb_list
+            )
+            fb_html = (
+                "<h4>Side-by-Side Commercial TRL ≥ 7 Fallback Comparison</h4>"
+                "<table><thead><tr><th>Fallback Material</th><th>TRL</th><th>Tier</th><th>Notes</th></tr></thead>"
+                f"<tbody>{fb_rows}</tbody></table>"
+            )
+        parts.append(
+            "<h3>Material Manufacturability &amp; TRL Gate</h3>"
+            "<table><thead><tr><th>Material</th><th>TRL</th><th>Tier</th><th>Availability</th></tr></thead>"
+            f"<tbody>{''.join(t_rows)}</tbody></table>{fb_html}"
+        )
+
+    guardrails_html = (
+        "<h2>Engineering Guardrails &amp; Manufacturability Audit</h2>"
+        f"<div class='card'>{''.join(parts)}</div>"
+        if parts
+        else ""
+    )
+    return scope_html, guardrails_html
+
+
 def export_html_dossier(
     db: Any,
     session_id: str,
@@ -640,6 +809,10 @@ def export_html_dossier(
     artifacts: list[ArtifactInfo],
     failing_checks: list[str] | None = None,
     anomaly_justifications: dict[str, str] | None = None,
+    validation_scope: str | None = None,
+    open_physical_risks: list[dict[str, Any]] | None = None,
+    honesty_flags: list[str] | None = None,
+    trl_fallback_comparison: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Export a self-contained portable HTML engineering dossier into ``db.traces_dir``."""
     session = db.get_session(session_id)
@@ -672,6 +845,10 @@ def export_html_dossier(
     metrics_bound = lean_res.get("metrics_bound")
     active_solvers = _detect_active_solvers(py_res)
 
+    scope_label = (
+        validation_scope
+        or "Analytical Model & Inequality Proof (Surrogate/Lumped-Parameter)"
+    )
     badge_cls = "badge-ok" if final_status == "VERIFIED" else "badge-warn"
     bound_badge = (
         '<span class="badge badge-ok">metrics_bound: true</span>'
@@ -680,6 +857,7 @@ def export_html_dossier(
         if metrics_bound is False
         else '<span class="badge badge-info">metrics_bound: n/a</span>'
     )
+    scope_badge = f'<span class="badge badge-info">{_esc(scope_label)}</span>'
 
     # Metrics & target compliance table
     metrics_dict = py_res.get("metrics") or {}
@@ -836,7 +1014,8 @@ def export_html_dossier(
     lean_status_val = str(lean_res.get("status") or "PENDING")
     lean_badge = "badge-ok" if lean_status_val == "PASS" else "badge-warn"
     lean_html = (
-        f"<p><span class='badge {lean_badge}'>{_esc(lean_status_val)}</span> {bound_badge}</p>"
+        f"<p><span class='badge {lean_badge}'>{_esc(lean_status_val)}</span> {bound_badge} {scope_badge}</p>"
+        f"<p><strong>Verification Scope:</strong> {_esc(scope_label)}</p>"
         f"<p><strong>Lean SHA-256:</strong> <code>{_esc(lean_sha)}</code></p>"
         f"<p><strong>Diagnostics:</strong> {len(lean_res.get('diagnostics') or [])} | "
         f"<strong>Cheat tokens:</strong> {_esc(', '.join(lean_res.get('cheat_tokens') or []) or 'none')}</p>"
@@ -891,6 +1070,20 @@ def export_html_dossier(
             f"{j_rows}</tbody></table></div>"
         )
 
+    scope_html, eng_guardrails_html = _render_engineering_guardrails_section(
+        session,
+        py_res,
+        validation_scope=scope_label,
+        open_physical_risks=open_physical_risks,
+        honesty_flags=honesty_flags,
+        trl_fallback_comparison=trl_fallback_comparison,
+    )
+    doc_heading = (
+        "Neurox Concept Dossier (Low-TRL)"
+        if final_status == "CONCEPT_VERIFIED_LOW_TRL"
+        else "Neurox Verified Engineering Dossier"
+    )
+
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -904,12 +1097,13 @@ def export_html_dossier(
   <header class="cert">
     <div class="cert-top">
       <div>
-        <h1>Neurox Verified Engineering Dossier</h1>
+        <h1>{doc_heading}</h1>
         <div style="color:#cbd5e1;font-size:0.95rem;">{_esc(session.goal)}</div>
       </div>
       <div>
         <span class="badge {badge_cls}">{_esc(final_status)}</span>
         {bound_badge}
+        {scope_badge}
       </div>
     </div>
     <div class="meta-grid">
@@ -950,6 +1144,10 @@ def export_html_dossier(
 
   <h2>Strict Lean 4 Proof Summary</h2>
   <div class="card">{lean_html}</div>
+
+  {scope_html}
+
+  {eng_guardrails_html}
 
   {modules_html}
 

@@ -60,6 +60,7 @@ _NEUROX_CHECK_PATH = Path(__file__).with_name("neurox_check.py")
 _SCIENTIA_PATH = Path(__file__).with_name("scientia.py")
 _MATERIALS_DISC_PATH = Path(__file__).with_name("materials_discovery.py")
 _TOPOLOGY_DISC_PATH = Path(__file__).with_name("topology_discovery.py")
+_ENG_GUARD_PATH = Path(__file__).with_name("engineering_guardrails.py")
 _MODULE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,40}$")
 _RESERVED_MODULE_NAMES: frozenset[str] = frozenset(
     {
@@ -328,6 +329,7 @@ def _export_colab_handoff(
     scientia_source = _SCIENTIA_PATH.read_text(encoding="utf-8")
     mat_disc_source = _MATERIALS_DISC_PATH.read_text(encoding="utf-8")
     topo_disc_source = _TOPOLOGY_DISC_PATH.read_text(encoding="utf-8")
+    eng_guard_source = _ENG_GUARD_PATH.read_text(encoding="utf-8")
     inlined_modules_blocks: list[str] = []
     for mod_rec in session_modules or []:
         m_name = str(mod_rec.get("module_name") or "").strip()
@@ -367,6 +369,11 @@ def _export_colab_handoff(
         f'    _td_mod = _types.ModuleType("topology_discovery")\n'
         f"    exec(_TOPO_DISC_SOURCE, _td_mod.__dict__)\n"
         f'    _sys.modules["topology_discovery"] = _td_mod\n\n'
+        f"_ENG_GUARD_SOURCE = {eng_guard_source!r}\n\n"
+        f'if "engineering_guardrails" not in _sys.modules:\n'
+        f'    _eg_mod = _types.ModuleType("engineering_guardrails")\n'
+        f"    exec(_ENG_GUARD_SOURCE, _eg_mod.__dict__)\n"
+        f'    _sys.modules["engineering_guardrails"] = _eg_mod\n\n'
         f"_NEUROX_CHECK_SOURCE = {neurox_check_source!r}\n\n"
         f'if "neurox_check" not in _sys.modules:\n'
         f'    _nc_mod = _types.ModuleType("neurox_check")\n'
@@ -469,6 +476,7 @@ def run_python_verifier(
             shutil.copy2(_SCIENTIA_PATH, temp_dir / "scientia.py")
             shutil.copy2(_MATERIALS_DISC_PATH, temp_dir / "materials_discovery.py")
             shutil.copy2(_TOPOLOGY_DISC_PATH, temp_dir / "topology_discovery.py")
+            shutil.copy2(_ENG_GUARD_PATH, temp_dir / "engineering_guardrails.py")
             shutil.copy2(_NEUROX_CHECK_PATH, temp_dir / "neurox_check.py")
             script_path = temp_dir / "script.py"
             script_path.write_text(python_code, encoding="utf-8")
@@ -617,6 +625,10 @@ def run_python_verifier(
                 physical_bounds=_extract_summary_list(payload, "physical_bounds"),
                 pareto_optimization=_extract_summary_list(payload, "pareto_optimization"),
                 scientia_records=_extract_summary_list(payload, "scientia_records"),
+                bom_checks=_extract_summary_list(payload, "bom_checks"),
+                loss_budget_checks=_extract_summary_list(payload, "loss_budget_checks"),
+                envelope_checks=_extract_summary_list(payload, "envelope_checks"),
+                material_trl_records=_extract_summary_list(payload, "material_trl_records"),
                 stdout=stdout,
                 stderr=stderr,
                 artifacts=artifacts,
@@ -684,6 +696,10 @@ def run_python_verifier(
     physical_bounds = _extract_summary_list(payload, "physical_bounds")
     pareto_optimization = _extract_summary_list(payload, "pareto_optimization")
     scientia_records = _extract_summary_list(payload, "scientia_records")
+    bom_checks = _extract_summary_list(payload, "bom_checks")
+    loss_budget_checks = _extract_summary_list(payload, "loss_budget_checks")
+    envelope_checks = _extract_summary_list(payload, "envelope_checks")
+    material_trl_records = _extract_summary_list(payload, "material_trl_records")
     reported_status = payload.get("status")
     reported_passed = bool(payload.get("passed"))
 
@@ -714,6 +730,13 @@ def run_python_verifier(
     if error_code is None:
         for failure_msg in failures:
             for code_tag in (
+                "STOICHIOMETRY_MASS_CONFLATION",
+                "STOICHIOMETRY_MISMATCH",
+                "BOM_SCHEMA_AMBIGUOUS",
+                "BOM_MASS_LIMIT_EXCEEDED",
+                "LOSS_BUDGET_INCOMPLETE",
+                "LOSS_BUDGET_VIOLATION",
+                "UNVERIFIED_SUBSYSTEM_ENVELOPE",
                 "GRID_CONVERGENCE_FAILED",
                 "CROSS_CHECK_CONSERVATION_FAILED",
                 "CROSS_CHECK_DIVERGENCE",
@@ -769,6 +792,10 @@ def run_python_verifier(
             physical_bounds=physical_bounds,
             pareto_optimization=pareto_optimization,
             scientia_records=scientia_records,
+            bom_checks=bom_checks,
+            loss_budget_checks=loss_budget_checks,
+            envelope_checks=envelope_checks,
+            material_trl_records=material_trl_records,
             anomaly_flags=anomaly_flags,
             lean_metrics_path=lean_metrics_path_str,
             lean_metric_names=lean_metric_names,
@@ -810,6 +837,10 @@ def run_python_verifier(
         adversarial_checks=adversarial_checks,
         physical_bounds=physical_bounds,
         scientia_records=scientia_records,
+        bom_checks=bom_checks,
+        loss_budget_checks=loss_budget_checks,
+        envelope_checks=envelope_checks,
+        material_trl_records=material_trl_records,
         anomaly_flags=anomaly_flags,
         error_code=error_code,
         stdout=stdout,

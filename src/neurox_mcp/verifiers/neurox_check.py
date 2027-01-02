@@ -35,6 +35,10 @@ _adversarial_checks: list[dict[str, Any]] = []
 _physical_bounds: list[dict[str, Any]] = []
 _pareto_optimizations: list[dict[str, Any]] = []
 _scientia_records: list[dict[str, Any]] = []
+_bom_checks: list[dict[str, Any]] = []
+_loss_budget_checks: list[dict[str, Any]] = []
+_envelope_checks: list[dict[str, Any]] = []
+_material_trl_records: list[dict[str, Any]] = []
 
 
 def reset_checks() -> None:
@@ -55,6 +59,10 @@ def reset_checks() -> None:
     _physical_bounds.clear()
     _pareto_optimizations.clear()
     _scientia_records.clear()
+    _bom_checks.clear()
+    _loss_budget_checks.clear()
+    _envelope_checks.clear()
+    _material_trl_records.clear()
 
 
 def declare_architecture(
@@ -2305,6 +2313,10 @@ def emit_result(
         "physical_bounds": _sanitize_for_json(_physical_bounds),
         "pareto_optimization": _sanitize_for_json(_pareto_optimizations),
         "scientia_records": _sanitize_for_json(_scientia_records),
+        "bom_checks": _sanitize_for_json(_bom_checks),
+        "loss_budget_checks": _sanitize_for_json(_loss_budget_checks),
+        "envelope_checks": _sanitize_for_json(_envelope_checks),
+        "material_trl_records": _sanitize_for_json(_material_trl_records),
     }
     print(status)
     print(f"{NEUROX_RESULT_PREFIX}{json.dumps(payload)}")
@@ -2334,10 +2346,31 @@ try:
 except ImportError:
     from neurox_mcp.verifiers import materials_discovery as _mat_disc_mod  # type: ignore[no-redef]
 
-_mat_disc_mod.set_audit_hook(_scientia_records.append, _failures.append)
+_mat_disc_mod.set_audit_hook(
+    _scientia_records.append,
+    _failures.append,
+    _material_trl_records.append,
+)
 invent_crystal_candidates = _mat_disc_mod.invent_crystal_candidates
 invent_molecule_candidates = _mat_disc_mod.invent_molecule_candidates
 evaluate_candidate_stability = _mat_disc_mod.evaluate_candidate_stability
+classify_material_trl = _mat_disc_mod.classify_material_trl
+
+# Additive engineering guardrails (standalone sibling or package import).
+try:
+    import engineering_guardrails as _eng_guard_mod  # type: ignore[import-not-found]
+except ImportError:
+    from neurox_mcp.verifiers import engineering_guardrails as _eng_guard_mod  # type: ignore[no-redef]
+
+_eng_guard_mod.set_audit_hooks(
+    bom_record_fn=_bom_checks.append,
+    loss_record_fn=_loss_budget_checks.append,
+    envelope_record_fn=_envelope_checks.append,
+    fail_fn=_failures.append,
+)
+check_bom_stoichiometry = _eng_guard_mod.check_bom_stoichiometry
+check_loss_budget = _eng_guard_mod.check_loss_budget
+check_subsystem_envelope = _eng_guard_mod.check_subsystem_envelope
 
 try:
     import topology_discovery as _topo_disc_mod  # type: ignore[import-not-found]
